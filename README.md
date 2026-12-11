@@ -6,6 +6,10 @@ This port uses the USB-C ESP32-32E 240×320 resistive-touch board. It reads the 
 
 The firmware probes for ILI9341 and ST7789 controllers using the board's SPI wiring. The backlight is on GPIO21, and the screen reset shares the ESP32 reset line. [Board pinout](https://www.lcdwiki.com/2.8inch_ESP32-32E_Display)
 
+## Install from a prebuilt release
+
+The [latest GitHub release](https://github.com/RandomArray/wifiweather-esp32/releases/latest) includes a single flashable image for the 4 MB ESP32-32E board, its SHA-256 checksum, USB setup tools, and step-by-step installation instructions.
+
 ## Back up and install
 
 Close any serial monitor before connecting. Replace `COM7` with your board's serial port. On Windows with Python installed, run these from the repository directory.
