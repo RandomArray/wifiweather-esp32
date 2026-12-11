@@ -5,6 +5,7 @@ from getpass import getpass
 from importlib.resources import files
 import json
 import re
+import sys
 import time
 from urllib.request import Request, urlopen
 
@@ -26,16 +27,41 @@ def send(port, data):
     port.flush()
 
 
-def wait_for(port, prefix, timeout=5):
+def wait_for(port, prefix, timeout=5, echo=True):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         line = port.readline().decode("utf-8", "replace").strip()
         if line.startswith("FIELD ERROR:"):
             raise SystemExit(line.removeprefix("FIELD ERROR: "))
         if line.startswith(prefix):
-            print(line)
+            if echo:
+                print(line)
             return line
-    raise SystemExit("WiFiWeather did not reply. Check the COM port and close other serial monitors.")
+    raise TimeoutError("WiFiWeather did not reply. Check the COM port and close other serial monitors.")
+
+
+def read_status(port):
+    for _ in range(3):
+        send(port, {"command": "status"})
+        try:
+            line = wait_for(port, "STATUS ", echo=False)
+        except TimeoutError:
+            print("Status response missing or interrupted; retrying.", file=sys.stderr)
+            continue
+        body, separator, checksum = line.rpartition(" crc=")
+        if separator:
+            calculated = 2166136261
+            for byte in body.encode("utf-8"):
+                calculated = ((calculated ^ byte) * 16777619) & 0xffffffff
+            valid = checksum.upper() == f"{calculated:08X}"
+        else:
+            body = line
+            valid = bool(re.search(r"\bversion=0\.[0-3]\.", line)) and "slideshow=" not in line
+        fields = body.split()[1:]
+        if valid and fields and all("=" in field for field in fields):
+            return dict(field.split("=", 1) for field in fields)
+        print("Serial diagnostics interrupted status; retrying.", file=sys.stderr)
+    raise RuntimeError("Unable to read valid board status after three attempts.")
 
 
 def prompt_station(current):
@@ -114,16 +140,25 @@ def get_preview(station):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="Serial port, for example COM7")
-    parser.add_argument("action", choices=("wifi", "station", "timezone", "colors", "page", "status", "preview"))
-    parser.add_argument("page", nargs="?", choices=("now", "history", "moon", "settings", "about", "menu"))
+    parser.add_argument("action", choices=("wifi", "station", "timezone", "colors", "clock", "page", "status", "preview"))
+    parser.add_argument("value", nargs="?", metavar="page|hours",
+                        help="page name for page (now, history, moon, solar, satellite, radar, settings, about, menu); "
+                             "12 or 24 for clock")
     args = parser.parse_args()
-    if (args.action == "page") != bool(args.page):
-        parser.error("provide a page name only with the page command")
+    pages = ("now", "history", "moon", "solar", "satellite", "radar", "settings", "about", "menu")
+    if args.action in ("page", "clock") and not args.value:
+        parser.error(f"the {args.action} command needs a value")
+    if args.action not in ("page", "clock") and args.value:
+        parser.error("only the page and clock commands take a value")
+    if args.action == "page" and args.value not in pages:
+        parser.error(f"choose a page from: {', '.join(pages)}")
+    if args.action == "clock" and args.value not in ("12", "24"):
+        parser.error("clock format must be 12 or 24")
 
     with open_board(args.port) as port:
-        send(port, {"command": "status"})
-        status = dict(field.split("=", 1) for field in wait_for(port, "STATUS ").split()[1:])
+        status = read_status(port)
         if args.action == "status":
+            print("STATUS " + " ".join(f"{key}={value}" for key, value in status.items()))
             return
 
         station = status.get("station")
@@ -141,8 +176,12 @@ def main():
             command, reply = {"command": "timezone", **prompt_timezone(status["timezone"])}, "TIMEZONE SAVED"
         elif args.action == "colors":
             command, reply = prompt_colors(status), "COLORS SAVED"
+        elif args.action == "clock":
+            if "clock_hours" not in status:
+                raise SystemExit("Update the board firmware to choose a 12/24-hour clock.")
+            command, reply = {"command": "clock", "hours": int(args.value)}, "CLOCK SAVED"
         else:
-            command, reply = {"command": "page", "page": args.page}, "PAGE "
+            command, reply = {"command": "page", "page": args.value}, "PAGE "
 
         send(port, command)
         wait_for(port, reply)
@@ -152,4 +191,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (TimeoutError, RuntimeError) as error:
+        raise SystemExit(str(error)) from error
