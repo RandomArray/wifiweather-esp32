@@ -36,11 +36,3 @@ On the ILI9341 version of the board, the capture tool reads the current pixels d
 ```
 
 Choose a new filename for each capture. The `captures` folder is ignored by Git.
-
-## Restore the original flash
-
-Use the matching backup from the same board. This writes the entire image back from address zero, including the original settings.
-
-```powershell
-.\.venv\Scripts\python -m esptool --chip esp32 --port COM7 --baud 460800 write-flash 0x0 backups/original.bin
-```
