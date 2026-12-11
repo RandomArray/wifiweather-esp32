@@ -1,0 +1,36 @@
+# WiFiWeather for ESP32
+
+This port uses the USB-C ESP32-32E 240×320 resistive-touch board. It reads the KMYF observation from the National Weather Service over HTTPS every 15 minutes and shows it on the LCD. The ESP32 advertises seven weather SSIDs on its current 2.4 GHz channel. They show as locked in Wi-Fi scans. The board runs in station-only mode, so the weather names cannot be joined and have no passwords. This project is a port of the [original WiFiWeather for Onion Omega](https://github.com/RandomArray/wifiweather).
+
+The firmware probes for ILI9341 and ST7789 controllers using the board's SPI wiring. The backlight is on GPIO21, and the screen reset shares the ESP32 reset line. [Board pinout](https://www.lcdwiki.com/2.8inch_ESP32-32E_Display)
+
+## Back up and install
+
+Close any serial monitor before connecting. Replace `COM7` with your board's serial port. On Windows with Python installed, run these from the repository directory.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install platformio 'esptool>=5,<6'
+New-Item -ItemType Directory -Force backups
+.\.venv\Scripts\python -m esptool --chip esp32 --port COM7 --baud 460800 --after no-reset read-flash 0 ALL backups/original.bin
+.\.venv\Scripts\python -m esptool --chip esp32 --port COM7 --baud 460800 --after no-reset read-flash 0 ALL backups/original-check.bin
+Get-FileHash backups/original.bin,backups/original-check.bin -Algorithm SHA256
+```
+
+Check that the two SHA-256 hashes match before uploading. Keep the original flash image private because it includes any saved settings. Use a new filename when backing up another board.
+
+```powershell
+.\.venv\Scripts\pio run -t upload --upload-port COM7
+.\.venv\Scripts\python tools/setup_board.py COM7 wifi
+.\.venv\Scripts\python tools/setup_board.py COM7 status
+```
+
+Enter a 2.4 GHz Wi-Fi network and its password at the local prompt. The board saves those settings in flash and reconnects after a restart. Use the same command to change networks. Run `tools/setup_board.py COM7 preview` with the same Python interpreter to send a NOAA observation from the PC to an unconfigured board for a temporary LCD and SSID check. Resetting the board clears the preview.
+
+## Restore the original flash
+
+Use the matching backup from the same board. This writes the entire image back from address zero, including the original settings.
+
+```powershell
+.\.venv\Scripts\python -m esptool --chip esp32 --port COM7 --baud 460800 write-flash 0x0 backups/original.bin
+```

@@ -1,0 +1,5 @@
+/.pio/
+/.pio-build.log
+/.venv/
+/backups/
+__pycache__/
