@@ -2,6 +2,8 @@
 
 This port uses the USB-C ESP32-32E 240×320 resistive-touch board. It reads the KMYF observation from the National Weather Service over HTTPS every 15 minutes and shows it on the LCD. The ESP32 advertises seven weather SSIDs on its current 2.4 GHz channel. They show as locked in Wi-Fi scans. The board runs in station-only mode, so the weather names cannot be joined and have no passwords. This project is a port of the [original WiFiWeather for Onion Omega](https://github.com/RandomArray/wifiweather).
 
+![WiFiWeather LCD showing the temperature, conditions, humidity, dew point, wind, and visibility](docs/wifiweather-lcd.png)
+
 The firmware probes for ILI9341 and ST7789 controllers using the board's SPI wiring. The backlight is on GPIO21, and the screen reset shares the ESP32 reset line. [Board pinout](https://www.lcdwiki.com/2.8inch_ESP32-32E_Display)
 
 ## Back up and install
