@@ -1,10 +1,13 @@
 #include "display.h"
+#include "clock.h"
+#include "version.h"
 
 #include <Adafruit_ILI9341.h>
 #include <Adafruit_ST7789.h>
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <SPI.h>
 #include <mbedtls/base64.h>
+#include <cmath>
 
 namespace {
 constexpr int Clock = 14;
@@ -14,12 +17,10 @@ constexpr int ChipSelect = 15;
 constexpr int DataCommand = 2;
 constexpr int Backlight = 21;
 constexpr int ScreenWidth = 320;
-constexpr uint16_t Background = 0x090D;
-constexpr uint16_t Card = 0x112F;
-constexpr uint16_t White = 0xEF7F;
-constexpr uint16_t Muted = 0x9DB6;
-constexpr uint16_t Accent = 0x5EFC;
-constexpr uint16_t Warning = 0xFE4A;
+constexpr int BacklightChannel = 0;
+constexpr const char *TabNames[] = {"Now", "History", "Settings", "About"};
+constexpr const char *ThemeNames[] = {"Ocean", "Slate", "Forest", "Paper"};
+Appearance palette{};
 
 SPIClass lcdSpi(HSPI);
 Adafruit_ILI9341 ili9341(&lcdSpi, DataCommand, ChipSelect, -1);
@@ -129,11 +130,195 @@ void label(int x, int y, const char *text, uint16_t color, uint8_t scale = 1) {
     lcd->print(text);
 }
 
-void tile(int x, int y, const char *title, const char *value) {
-    lcd->fillRoundRect(x, y, 144, 38, 5, Card);
-    label(x + 8, y + 5, title, Muted);
-    label(x + 8, y + 17, value, White, strlen(value) <= 10 ? 2 : 1);
+uint16_t mix(uint16_t base, uint16_t other, unsigned amount) {
+    unsigned red = ((base >> 11) * (100 - amount) + (other >> 11) * amount) / 100;
+    unsigned green = (((base >> 5) & 63) * (100 - amount) + ((other >> 5) & 63) * amount) / 100;
+    unsigned blue = ((base & 31) * (100 - amount) + (other & 31) * amount) / 100;
+    return (red << 11) | (green << 5) | blue;
 }
+
+uint16_t cardColor() { return mix(palette.background, palette.text, 9); }
+uint16_t mutedColor() { return mix(palette.background, palette.text, 70); }
+
+void centerLabel(int x, int y, const char *text, uint16_t color) {
+    label(x - 3 * strlen(text), y, text, color);
+}
+
+void tile(int x, int y, const char *title, const char *value) {
+    lcd->fillRoundRect(x, y, 144, 36, 5, cardColor());
+    label(x + 8, y + 5, title, mutedColor());
+    label(x + 8, y + 16, value, palette.text, strlen(value) <= 10 ? 2 : 1);
+}
+
+void drawMoon(time_t now) {
+    if (now < EarliestValidTime) return;
+    constexpr int X = 263, Y = 60, Radius = 17;
+    constexpr double Tau = 6.283185307179586;
+    double phase = moonPhase(now);
+    double boundary = cos(Tau * phase);
+    lcd->fillCircle(X, Y, Radius, cardColor());
+    for (int row = -Radius; row <= Radius; ++row) {
+        int edge = sqrt(Radius * Radius - row * row);
+        int terminator = lround(edge * boundary);
+        if (phase < 0.5 && edge > terminator) {
+            lcd->drawFastHLine(X + terminator, Y + row, edge - terminator, palette.accent);
+        } else if (phase >= 0.5 && edge > terminator) {
+            lcd->drawFastHLine(X - edge, Y + row, edge - terminator, palette.accent);
+        }
+    }
+    lcd->drawCircle(X, Y, Radius, mutedColor());
+    centerLabel(X, 82, moonPhaseName(phase), palette.text);
+    char illuminated[16];
+    snprintf(illuminated, sizeof(illuminated), "%ld%% lit", lround(50 * (1 - boundary)));
+    centerLabel(X, 92, illuminated, mutedColor());
+}
+
+void drawNow(const DisplayState &state) {
+    drawMoon(state.now);
+    if (!state.weather) {
+        label(12, 65, "Waiting for weather", palette.text);
+        label(12, 196, state.status, palette.accent);
+        return;
+    }
+    const Weather &weather = *state.weather;
+    char mainTemp[22];
+    snprintf(mainTemp, sizeof(mainTemp), "%s", weather.temperature);
+    if (char *separator = strstr(mainTemp, " (")) *separator = '\0';
+    lcd->setFont(&FreeSansBold24pt7b);
+    lcd->setTextSize(1);
+    lcd->setTextColor(palette.text);
+    lcd->setCursor(12, 76);
+    lcd->print(mainTemp);
+
+    char conditions[32];
+    snprintf(conditions, sizeof(conditions), "%.29s%s", weather.conditions, strlen(weather.conditions) > 29 ? ".." : "");
+    label(12, 84, conditions, palette.accent, strlen(conditions) <= 16 ? 2 : 1);
+    tile(12, 105, "HUMIDITY", weather.humidity);
+    tile(164, 105, "DEW POINT", weather.dewpoint);
+    char wind[24];
+    snprintf(wind, sizeof(wind), "%s %s", weather.windDirection, weather.windSpeed);
+    tile(12, 145, "WIND", strcmp(weather.windDirection, "Calm") == 0 ? "Calm" : wind);
+    tile(164, 145, "VISIBILITY", weather.visibility);
+
+    char when[48];
+    formatLocalTime(when, sizeof(when), weather.sample.observed, "Observed %m/%d/%Y %I:%M %p %Z");
+    label(12, 188, when, mutedColor());
+    label(12, 199, state.status, palette.accent);
+}
+
+void drawGraph(const WeatherHistory &history, time_t now, int top, bool humidity) {
+    constexpr int Left = 47, Right = 305, Height = 48;
+    const time_t start = now - HistorySeconds;
+    int low = INT16_MAX, high = INT16_MIN;
+    for (const auto &sample : history.samples) {
+        int value = humidity ? sample.humidity : sample.temperature;
+        if (sample.observed && sample.observed >= start && sample.observed <= now && value != MissingReading) {
+            low = min(low, value);
+            high = max(high, value);
+        }
+    }
+    label(12, top - 14, humidity ? "HUMIDITY (%)" : "TEMPERATURE (F)", palette.text);
+    lcd->fillRect(Left, top, Right - Left + 1, Height + 1, cardColor());
+    if (high < low) {
+        label(Left + 10, top + 19, "Waiting for NOAA readings", mutedColor());
+        return;
+    }
+    if (high == low) {
+        low = humidity ? max(0, low - 10) : low - 10;
+        high = humidity ? min(1000, high + 10) : high + 10;
+    }
+    char limit[13];
+    snprintf(limit, sizeof(limit), "%.1f", high / 10.0);
+    label(12, top, limit, mutedColor());
+    snprintf(limit, sizeof(limit), "%.1f", low / 10.0);
+    label(12, top + Height - 7, limit, mutedColor());
+    lcd->drawFastHLine(Left, top + Height / 2, Right - Left + 1, mix(palette.background, palette.text, 20));
+    lcd->drawFastVLine((Left + Right) / 2, top, Height + 1, mix(palette.background, palette.text, 20));
+
+    int previousX = 0, previousY = 0;
+    time_t previous = 0;
+    for (time_t bucket = start / HistoryInterval; bucket <= now / HistoryInterval; ++bucket) {
+        const auto &sample = history.samples[bucket % HistorySlots];
+        int value = humidity ? sample.humidity : sample.temperature;
+        if (sample.observed < start || sample.observed > now || sample.observed / HistoryInterval != bucket || value == MissingReading) continue;
+        int x = map(sample.observed, start, now, Left, Right);
+        int y = map(value, low, high, top + Height, top);
+        if (previous && sample.observed - previous <= 3 * 3600) lcd->drawLine(previousX, previousY, x, y, palette.accent);
+        lcd->fillCircle(x, y, 2, palette.accent);
+        previousX = x;
+        previousY = y;
+        previous = sample.observed;
+    }
+}
+
+void drawHistory(const DisplayState &state) {
+    if (state.now < EarliestValidTime) {
+        label(12, 56, "Waiting for the clock", palette.text);
+        return;
+    }
+    drawGraph(state.history, state.now, 55, false);
+    drawGraph(state.history, state.now, 136, true);
+    label(47, 192, "24h ago", mutedColor());
+    centerLabel(176, 192, "12h ago", mutedColor());
+    label(287, 192, "Now", mutedColor());
+}
+
+void drawSettings(const DisplayState &state) {
+    label(12, 45, "TIME ZONE", mutedColor());
+    label(12, 58, state.timezone, palette.text);
+    label(12, ThemesTop - 10, "COLORS", mutedColor());
+    for (unsigned i = 0; i < ThemeCount; ++i) {
+        const int x = 12 + 76 * i;
+        const auto preview = theme(i, palette.brightness);
+        lcd->fillRoundRect(x, ThemesTop, 68, 32, 4, preview.background);
+        lcd->drawRoundRect(x, ThemesTop, 68, 32, 4, preview.accent);
+        centerLabel(x + 34, ThemesTop + 12, ThemeNames[i], preview.text);
+    }
+    const auto brightness = state.appearance.brightness;
+    char percent[12];
+    snprintf(percent, sizeof(percent), "%u%%", (brightness * 100 + 127) / 255);
+    label(12, BrightnessTop - 10, "BACKLIGHT", mutedColor());
+    lcd->fillRoundRect(12, BrightnessTop, 144, 28, 4, cardColor());
+    centerLabel(84, BrightnessTop + 10, "- Dim", palette.text);
+    lcd->fillRoundRect(164, BrightnessTop, 144, 28, 4, cardColor());
+    centerLabel(236, BrightnessTop + 10, "+ Brighten", palette.text);
+    label(276, BrightnessTop - 10, percent, mutedColor());
+    lcd->fillRoundRect(12, RefreshTop, 296, 26, 4, cardColor());
+    centerLabel(160, RefreshTop + 9, "Refresh weather", palette.accent);
+}
+
+void drawAbout(const DisplayState &state) {
+    label(12, 48, "WiFiWeather", palette.text, 2);
+    char version[24];
+    snprintf(version, sizeof(version), "Firmware v%s", FirmwareVersion);
+    label(12, 71, version, palette.accent);
+    label(12, 92, "ESP32-32E / 320 x 240 resistive touchscreen", palette.text);
+    label(12, 105, lcd == &ili9341 ? "ILI9341 LCD" : "ST7789 LCD", mutedColor());
+    char station[40];
+    snprintf(station, sizeof(station), "NOAA station: %s", state.station);
+    label(12, 125, station, palette.text);
+    label(12, 143, state.timezone, mutedColor());
+    label(12, 162, state.status, palette.accent);
+    label(12, 190, "github.com/RandomArray/wifiweather-esp32", mutedColor());
+}
+
+void drawTabs(Page selected) {
+    lcd->fillRect(0, TabsTop, ScreenWidth, 240 - TabsTop, cardColor());
+    for (int tab = 0; tab < 4; ++tab) {
+        int left = tab * ScreenWidth / 4;
+        int right = (tab + 1) * ScreenWidth / 4;
+        bool active = tab == static_cast<int>(selected);
+        if (active) lcd->fillRect(left, TabsTop, right - left, 2, palette.accent);
+        centerLabel((left + right) / 2, TabsTop + 12, TabNames[tab], active ? palette.accent : palette.text);
+    }
+}
+}
+
+Appearance theme(unsigned index, uint8_t brightness) {
+    constexpr uint16_t presets[][3] = {{0x090D, 0xEF7F, 0x5EFC}, {0x18E3, 0xFFFF, 0x7DFF},
+                                      {0x09A6, 0xEF9D, 0x9F49}, {0xF7BE, 0x18E3, 0x0253}};
+    const auto &colors = presets[index % ThemeCount];
+    return {colors[0], colors[1], colors[2], brightness};
 }
 
 void beginDisplay() {
@@ -154,49 +339,46 @@ void beginDisplay() {
         st7789.invertDisplay(false);
     }
     lcd->setTextWrap(false);
-    lcd->fillScreen(Background);
-    digitalWrite(Backlight, HIGH);
+    lcd->fillScreen(theme(0, 255).background);
+    ledcSetup(BacklightChannel, 12000, 8);
+    ledcAttachPin(Backlight, BacklightChannel);
+    setDisplayBrightness(255);
     Serial.printf("LCD ready (%s, %dx%d)\n", sitronix ? "ST7789" : "ILI9341", lcd->width(), lcd->height());
 }
 
-void drawDisplay(const char *station, const Weather *weather, const char *status, bool ready) {
-    lcd->fillScreen(Background);
-    lcd->fillRect(0, 0, ScreenWidth, 29, Card);
-    label(12, 7, "WiFiWeather", White, 2);
-    label(ScreenWidth - 12 - 6 * strlen(station), 10, station, Accent);
+void setDisplayBrightness(uint8_t brightness) {
+    ledcWrite(BacklightChannel, brightness);
+}
 
-    if (weather) {
-        char mainTemp[22];
-        snprintf(mainTemp, sizeof(mainTemp), "%s", weather->temperature);
-        if (char *separator = strstr(mainTemp, " (")) {
-            *separator = '\0';
-        }
-        lcd->setFont(&FreeSansBold24pt7b);
-        lcd->setTextSize(1);
-        lcd->setTextColor(White);
-        lcd->setCursor(12, 76);
-        lcd->print(mainTemp);
-
-        char conditions[52];
-        snprintf(conditions, sizeof(conditions), "%.49s%s", weather->conditions,
-                 strlen(weather->conditions) > 49 ? ".." : "");
-        label(12, 87, conditions, Accent, strlen(conditions) <= 25 ? 2 : 1);
-        tile(12, 109, "HUMIDITY", weather->humidity);
-        tile(164, 109, "DEW POINT", weather->dewpoint);
-        char wind[24];
-        snprintf(wind, sizeof(wind), "%s %s", weather->windDirection, weather->windSpeed);
-        tile(12, 154, "WIND", strcmp(weather->windDirection, "Calm") == 0 ? "Calm" : wind);
-        tile(164, 154, "VISIBILITY", weather->visibility);
-        char when[46];
-        snprintf(when, sizeof(when), "Observed %.10s %.5s %s", weather->observed, weather->observed + 11,
-                 strlen(weather->observed) == 25 ? weather->observed + 19 : "UTC");
-        label(12, 201, when, Muted);
-    } else {
-        label(12, 68, "Waiting for weather", White, 2);
+void drawClock(time_t now) {
+    lcd->fillRect(208, 0, ScreenWidth - 208, 34, cardColor());
+    lcd->fillRect(0, 22, 200, 12, cardColor());
+    if (now < EarliestValidTime) {
+        label(230, 12, "Clock syncing", mutedColor());
+        return;
     }
+    char date[16], clock[16], zone[16];
+    formatLocalTime(date, sizeof(date), now, "%m/%d/%Y");
+    formatLocalTime(clock, sizeof(clock), now, "%I:%M %p");
+    formatLocalTime(zone, sizeof(zone), now, "%Z");
+    label(12, 23, date, mutedColor());
+    label(308 - 12 * strlen(clock), 4, clock, palette.text, 2);
+    label(308 - 6 * strlen(zone), 23, zone, mutedColor());
+}
 
-    lcd->fillRect(0, 218, ScreenWidth, 22, Card);
-    label(12, 225, status, ready ? Accent : Warning);
+void drawDisplay(const DisplayState &state) {
+    palette = state.appearance;
+    lcd->fillScreen(palette.background);
+    lcd->fillRect(0, 0, ScreenWidth, 34, cardColor());
+    label(12, 4, state.station, palette.accent, 2);
+    drawClock(state.now);
+    switch (state.page) {
+        case Page::Now: drawNow(state); break;
+        case Page::History: drawHistory(state); break;
+        case Page::Settings: drawSettings(state); break;
+        case Page::About: drawAbout(state); break;
+    }
+    drawTabs(state.page);
 }
 
 void beginScreenshot() {

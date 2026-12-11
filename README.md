@@ -1,10 +1,17 @@
 # WiFiWeather for ESP32
 
-This port uses the USB-C ESP32-32E 240×320 resistive-touch board. It fetches the latest observation from your chosen National Weather Service station over HTTPS every 15 minutes and shows it on the LCD. Observation dates use `MM/DD/YYYY`. The ESP32 advertises seven weather SSIDs on its current 2.4 GHz channel. They show as locked in Wi-Fi scans. The board runs in station-only mode, so the weather names cannot be joined and have no passwords. This project is a port of the [original WiFiWeather for Onion Omega](https://github.com/RandomArray/wifiweather).
+This port uses the USB-C ESP32-32E 240×320 resistive-touch board. It fetches the latest observation from your chosen National Weather Service station over HTTPS every 15 minutes. The LCD shows the current local time and uses `MM/DD/YYYY` for dates. The ESP32 broadcasts five locked, read-only weather SSIDs on its 2.4 GHz channel. They carry conditions, temperature with dew point, humidity, wind speed with direction, and visibility. This project is a port of the [original WiFiWeather for Onion Omega](https://github.com/RandomArray/wifiweather).
 
-![WiFiWeather LCD showing the temperature, conditions, humidity, dew point, wind, and visibility](docs/wifiweather-lcd.png)
+![WiFiWeather Now page showing local time, current conditions, moon phase, and the four touchscreen tabs](docs/wifiweather-lcd.png)
 
 The firmware probes for ILI9341 and ST7789 controllers using the board's SPI wiring. The backlight is on GPIO21, and the screen reset shares the ESP32 reset line. [Board pinout](https://www.lcdwiki.com/2.8inch_ESP32-32E_Display)
+
+## Use the touchscreen
+
+- **Now** shows the station, local clock, weather, and estimated moon phase and illumination.
+- **History** graphs temperature and humidity over the last 24 hours. The board takes an initial set of readings from NOAA and saves new readings to flash as they arrive. Gaps in station data can leave breaks in the graph.
+- **Settings** has four color presets, brightness controls, and a manual weather refresh.
+- **About** shows the installed firmware version, display type, station, time zone, and project address.
 
 ## Install from a prebuilt release
 
@@ -16,7 +23,7 @@ Close any serial monitor before connecting. Replace `COM7` with your board's ser
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python -m pip install platformio 'esptool>=5,<6'
+.\.venv\Scripts\python -m pip install platformio 'esptool>=5.7,<6' tzlocal tzdata
 New-Item -ItemType Directory -Force backups
 .\.venv\Scripts\python -m esptool --chip esp32 --port COM7 --baud 460800 --after no-reset read-flash 0 ALL backups/original.bin
 .\.venv\Scripts\python -m esptool --chip esp32 --port COM7 --baud 460800 --after no-reset read-flash 0 ALL backups/original-check.bin
@@ -31,7 +38,17 @@ Check that the two SHA-256 hashes match before uploading. Keep the original flas
 .\.venv\Scripts\python tools/setup_board.py COM7 status
 ```
 
-Enter your 2.4 GHz Wi-Fi network, password, and NOAA station code. Press Enter at the station prompt to keep the current code. New boards default to `KMYF`. The board saves the settings in flash and reconnects after a restart. To change just the station, run `tools/setup_board.py COM7 station` with the same Python interpreter. [National Weather Service API documentation](https://www.weather.gov/documentation/services-web-api)
+Enter your 2.4 GHz Wi-Fi network, password, NOAA station code, and time zone. Press Enter at the station prompt to keep the current code. New boards default to `KMYF`. Setup suggests the computer's time zone until a zone has been saved. Enter an IANA name such as `America/Los_Angeles` to override it. The board saves the settings and reconnects after restarting. [National Weather Service API documentation](https://www.weather.gov/documentation/services-web-api)
+
+To update individual settings over USB, use these commands from the same Python environment.
+
+```powershell
+.\.venv\Scripts\python tools/setup_board.py COM7 station
+.\.venv\Scripts\python tools/setup_board.py COM7 timezone
+.\.venv\Scripts\python tools/setup_board.py COM7 colors
+```
+
+The `colors` command accepts six-digit HTML hex values for the background, text, and accent. Press Enter at a color prompt to keep that value.
 
 Run `tools/setup_board.py COM7 preview` to send an observation for the saved station from the PC to an unconfigured board for a temporary LCD and SSID check. Resetting the board clears the preview.
 

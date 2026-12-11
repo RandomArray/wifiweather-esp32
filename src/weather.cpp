@@ -1,4 +1,5 @@
 #include "weather.h"
+#include "clock.h"
 
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -36,20 +37,60 @@ void printableText(char *out, size_t size, const char *in) {
     }
     out[i] = '\0';
 }
+
+float fahrenheit(float celsius) {
+    return celsius * 1.8f + 32;
+}
+
+int16_t tenths(float value) {
+    return isfinite(value) && value > -3276 && value < 3276 ? lroundf(value * 10) : MissingReading;
+}
+
+WeatherSample historySample(JsonObjectConst properties) {
+    return {static_cast<uint32_t>(observationTime(properties["timestamp"] | "")),
+            tenths(fahrenheit(measurement(properties, "temperature", "wmoUnit:degC"))),
+            tenths(measurement(properties, "relativeHumidity", "wmoUnit:percent"))};
+}
+
+void filterObservation(JsonObject fields, std::initializer_list<const char *> measurements) {
+    fields["timestamp"] = true;
+    for (const char *field : measurements) {
+        fields[field]["value"] = true;
+        fields[field]["unitCode"] = true;
+    }
+}
+
+bool fetchJson(const String &url, const JsonDocument &filter, JsonDocument &result) {
+    WiFiClientSecure tls;
+    tls.setCACert(nwsRoot);
+    tls.setHandshakeTimeout(8);
+    HTTPClient http;
+    http.setConnectTimeout(5000);
+    http.setTimeout(5000);
+    http.useHTTP10(true);
+    http.setUserAgent("WiFiWeather/1.0 (https://github.com/RandomArray/wifiweather)");
+    if (!http.begin(tls, url)) return false;
+    http.addHeader("Accept", "application/geo+json");
+    int response = http.GET();
+    if (response != HTTP_CODE_OK) {
+        Serial.printf("NWS request failed (%d)\n", response);
+        return false;
+    }
+    auto error = deserializeJson(result, http.getStream(), DeserializationOption::Filter(filter));
+    if (error) {
+        Serial.printf("NWS response failed (%s)\n", error.c_str());
+        return false;
+    }
+    return true;
+}
 }
 
 bool parseObservation(JsonObjectConst properties, Weather &weather) {
-    const char *observed = properties["timestamp"] | "";
-    if (strlen(observed) < 20 || observed[4] != '-' || observed[7] != '-' || observed[10] != 'T') {
-        return false;
-    }
+    weather.sample = historySample(properties);
+    if (!weather.sample.observed) return false;
 
     const char *conditions = properties["textDescription"] | "";
     printableText(weather.conditions, sizeof(weather.conditions), *conditions ? conditions : "Conditions unavailable");
-    char timestamp[sizeof(weather.observed)];
-    printableText(timestamp, sizeof(timestamp), observed);
-    snprintf(weather.observed, sizeof(weather.observed), "%.2s/%.2s/%.4s%.15s",
-             timestamp + 5, timestamp + 8, timestamp, timestamp + 10);
     temperature(weather.temperature, measurement(properties, "temperature", "wmoUnit:degC"));
     temperature(weather.dewpoint, measurement(properties, "dewpoint", "wmoUnit:degC"));
     quantity(weather.humidity, sizeof(weather.humidity), measurement(properties, "relativeHumidity", "wmoUnit:percent"), "%.0f%%");
@@ -71,55 +112,57 @@ bool parseObservation(JsonObjectConst properties, Weather &weather) {
 }
 
 bool fetchWeather(const char *station, Weather &weather) {
-    WiFiClientSecure tls;
-    tls.setCACert(nwsRoot);
-    tls.setHandshakeTimeout(8);
-    HTTPClient http;
-    http.setConnectTimeout(5000);
-    http.setTimeout(5000);
-    http.useHTTP10(true);
-    http.setUserAgent("WiFiWeather/1.0 (https://github.com/RandomArray/wifiweather)");
-    String url = String("https://api.weather.gov/stations/") + station + "/observations/latest";
-    if (!http.begin(tls, url)) {
-        return false;
-    }
-    http.addHeader("Accept", "application/geo+json");
-    int response = http.GET();
-    if (response != HTTP_CODE_OK) {
-        Serial.printf("NWS request failed for %s (%d)\n", station, response);
-        return false;
-    }
-
     JsonDocument filter;
     auto fields = filter["properties"].to<JsonObject>();
-    fields["timestamp"] = true;
     fields["textDescription"] = true;
-    for (const char *field : {"temperature", "dewpoint", "relativeHumidity", "windSpeed", "windDirection", "visibility"}) {
-        fields[field]["value"] = true;
-        fields[field]["unitCode"] = true;
-    }
+    filterObservation(fields, {"temperature", "dewpoint", "relativeHumidity", "windSpeed", "windDirection", "visibility"});
     JsonDocument observation;
-    auto error = deserializeJson(observation, http.getStream(), DeserializationOption::Filter(filter));
-    if (error) {
-        Serial.printf("NWS response failed (%s)\n", error.c_str());
-        return false;
+    const String url = String("https://api.weather.gov/stations/") + station + "/observations/latest";
+    return fetchJson(url, filter, observation) && parseObservation(observation["properties"].as<JsonObjectConst>(), weather);
+}
+
+bool fetchRecentWeather(const char *station, time_t now, WeatherHistory &recent) {
+    constexpr time_t Window = 6 * 3600;
+    const String url = String("https://api.weather.gov/stations/") + station + "/observations?limit=80";
+    JsonDocument filter;
+    filterObservation(filter["features"][0]["properties"].to<JsonObject>(), {"temperature", "relativeHumidity"});
+    bool complete = true;
+    for (time_t end = now; end > now - HistorySeconds; end -= Window) {
+        const time_t start = end - Window;
+        char utcStart[24], utcEnd[24];
+        tm utc{};
+        gmtime_r(&start, &utc);
+        strftime(utcStart, sizeof(utcStart), "%Y-%m-%dT%H:%M:%SZ", &utc);
+        gmtime_r(&end, &utc);
+        strftime(utcEnd, sizeof(utcEnd), "%Y-%m-%dT%H:%M:%SZ", &utc);
+        JsonDocument history;
+        if (!fetchJson(url + "&start=" + utcStart + "&end=" + utcEnd, filter, history)) {
+            complete = false;
+            continue;
+        }
+        for (JsonObjectConst feature : history["features"].as<JsonArrayConst>()) {
+            recent.add(historySample(feature["properties"].as<JsonObjectConst>()), now);
+        }
     }
-    return parseObservation(observation["properties"].as<JsonObjectConst>(), weather);
+    return complete;
 }
 
 WeatherNames weatherNames(const char *station, const Weather &weather) {
     WeatherNames names{};
-    const int conditionLength = 19 - static_cast<int>(strlen(station));
-    snprintf(names.ssid[0], 33, ">> %s Weather: %.*s", station, conditionLength, weather.conditions);
-    snprintf(names.ssid[1], 33, ">> Temp: %s", weather.temperature);
-    snprintf(names.ssid[2], 33, ">> Relative Humidity: %.10s", weather.humidity);
-    snprintf(names.ssid[3], 33, ">> Dewpoint: %.19s", weather.dewpoint);
+    const int conditionLength = 27 - static_cast<int>(strlen(station));
+    snprintf(names.ssid[0], 33, ">> %s: %.*s", station, conditionLength, weather.conditions);
+    auto fahrenheitLength = [](const char *text) {
+        const char *separator = strstr(text, " (");
+        return separator ? static_cast<int>(separator - text) : static_cast<int>(strlen(text));
+    };
+    snprintf(names.ssid[1], 33, ">> Temp %.*s | Dew %.*s", fahrenheitLength(weather.temperature), weather.temperature,
+             fahrenheitLength(weather.dewpoint), weather.dewpoint);
+    snprintf(names.ssid[2], 33, ">> Humidity: %s", weather.humidity);
     if (strcmp(weather.windDirection, "Calm") == 0) {
-        strcpy(names.ssid[4], ">> Wind: Calm");
+        strcpy(names.ssid[3], ">> Wind: Calm");
     } else {
-        snprintf(names.ssid[4], 33, ">> Wind: %s", weather.windSpeed);
+        snprintf(names.ssid[3], 33, ">> Wind: %s %s", weather.windDirection, weather.windSpeed);
     }
-    snprintf(names.ssid[5], 33, ">> Wind Direction: %s", weather.windDirection);
-    snprintf(names.ssid[6], 33, ">> Visibility: %s", weather.visibility);
+    snprintf(names.ssid[4], 33, ">> Visibility: %s", weather.visibility);
     return names;
 }
