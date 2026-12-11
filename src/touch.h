@@ -5,5 +5,7 @@ struct TouchPoint {
     int y;
 };
 
+enum class TouchEvent { None, Pressed, Moved, Released };
+
 void beginTouch();
-bool readTap(TouchPoint &point);
+TouchEvent readTouch(TouchPoint &point);

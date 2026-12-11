@@ -115,7 +115,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="Serial port, for example COM7")
     parser.add_argument("action", choices=("wifi", "station", "timezone", "colors", "page", "status", "preview"))
-    parser.add_argument("page", nargs="?", choices=("now", "history", "settings", "about"))
+    parser.add_argument("page", nargs="?", choices=("now", "history", "moon", "settings", "about", "menu"))
     args = parser.parse_args()
     if (args.action == "page") != bool(args.page):
         parser.error("provide a page name only with the page command")

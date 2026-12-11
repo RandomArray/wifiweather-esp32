@@ -2,14 +2,17 @@
 
 This port uses the USB-C ESP32-32E 240×320 resistive-touch board. It fetches the latest observation from your chosen National Weather Service station over HTTPS every 15 minutes. The LCD shows the current local time and uses `MM/DD/YYYY` for dates. The ESP32 broadcasts five locked, read-only weather SSIDs on its 2.4 GHz channel. They carry conditions, temperature with dew point, humidity, wind speed with direction, and visibility. This project is a port of the [original WiFiWeather for Onion Omega](https://github.com/RandomArray/wifiweather).
 
-![WiFiWeather Now page showing local time, current conditions, moon phase, and the four touchscreen tabs](docs/wifiweather-lcd.png)
+![WiFiWeather Now page showing local time, current conditions, and the weather icon](docs/wifiweather-lcd.png)
 
 The firmware probes for ILI9341 and ST7789 controllers using the board's SPI wiring. The backlight is on GPIO21, and the screen reset shares the ESP32 reset line. [Board pinout](https://www.lcdwiki.com/2.8inch_ESP32-32E_Display)
 
 ## Use the touchscreen
 
-- **Now** shows the station, local clock, weather, and estimated moon phase and illumination.
+Swipe left or right to cycle through pages. Tap the bottom handle or drag upward from it to open the page menu over the current screen. Tap a page to jump to it. Swipe down on the menu, tap above it, or tap **X** to dismiss it.
+
+- **Now** shows the station, local clock, current conditions, and a weather icon.
 - **History** graphs temperature and humidity over the last 24 hours. The board takes an initial set of readings from NOAA and saves new readings to flash as they arrive. Gaps in station data can leave breaks in the graph.
+- **Moon** shows the estimated phase, illumination, lunar age, waxing or waning trend, and local dates for the next new and full moons.
 - **Settings** has four color presets, brightness controls, and a manual weather refresh.
 - **About** shows the installed firmware version, display type, station, time zone, and project address.
 

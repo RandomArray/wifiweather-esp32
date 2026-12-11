@@ -64,13 +64,23 @@ void formatLocalTime(char *out, size_t size, time_t timestamp, const char *forma
 
 double moonPhase(time_t timestamp) {
     constexpr double NewMoonEpoch = 947182440;  // NASA new moon, 01/06/2000 at 18:14 UTC.
-    constexpr double SynodicSeconds = 29.530588 * 86400;
+    constexpr double SynodicSeconds = SynodicDays * 86400;
     double phase = (timestamp - NewMoonEpoch) / SynodicSeconds;
     return phase - floor(phase);
 }
 
+time_t nextMoonPhase(time_t timestamp, double phase, double target) {
+    double remaining = target - phase;
+    if (remaining <= 0) remaining += 1;
+    return timestamp + lround(remaining * SynodicDays * 86400);
+}
+
 const char *moonPhaseName(double phase) {
-    constexpr const char *names[] = {"New Moon", "Waxing Crescent", "First Quarter", "Waxing Gibbous",
-                                     "Full Moon", "Waning Gibbous", "Last Quarter", "Waning Crescent"};
-    return names[static_cast<unsigned>(phase * 8 + 0.5) % 8];
+    constexpr const char *major[] = {"New Moon", "First Quarter", "Full Moon", "Last Quarter"};
+    constexpr const char *between[] = {"Waxing Crescent", "Waxing Gibbous", "Waning Gibbous", "Waning Crescent"};
+    const double quarter = phase * 4;
+    const long nearest = lround(quarter);
+    // Reserve the major phase name for the roughly 14 hours on either side of its estimate.
+    if (fabs(quarter - nearest) <= 0.08) return major[nearest % 4];
+    return between[static_cast<unsigned>(quarter)];
 }

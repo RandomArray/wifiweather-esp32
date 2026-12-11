@@ -1,10 +1,12 @@
 #include "display.h"
 #include "clock.h"
+#include "condition_icon.h"
 #include "version.h"
 
 #include <Adafruit_ILI9341.h>
 #include <Adafruit_ST7789.h>
 #include <Fonts/FreeSansBold24pt7b.h>
+#include <Fonts/FreeSansBold9pt7b.h>
 #include <SPI.h>
 #include <mbedtls/base64.h>
 #include <cmath>
@@ -18,7 +20,14 @@ constexpr int DataCommand = 2;
 constexpr int Backlight = 21;
 constexpr int ScreenWidth = 320;
 constexpr int BacklightChannel = 0;
-constexpr const char *TabNames[] = {"Now", "History", "Settings", "About"};
+constexpr const char *PageLabels[] = {"Now", "History", "Moon", "Settings", "About"};
+constexpr const char *PageDescriptions[] = {"Weather now", "24-hour graphs", "Lunar details", "Colors & light", "Device info"};
+constexpr int MenuTileLeft = 12;
+constexpr int MenuTileTop = 126;
+constexpr int MenuTileWidth = 96;
+constexpr int MenuTileHeight = 48;
+constexpr int MenuTileStrideX = 100;
+constexpr int MenuTileStrideY = 53;
 constexpr const char *ThemeNames[] = {"Ocean", "Slate", "Forest", "Paper"};
 Appearance palette{};
 
@@ -150,37 +159,57 @@ void tile(int x, int y, const char *title, const char *value) {
     label(x + 8, y + 16, value, palette.text, strlen(value) <= 10 ? 2 : 1);
 }
 
-void drawMoon(time_t now) {
-    if (now < EarliestValidTime) return;
-    constexpr int X = 263, Y = 60, Radius = 17;
+void drawPhaseDisc(int x, int y, int radius, double phase) {
     constexpr double Tau = 6.283185307179586;
-    double phase = moonPhase(now);
     double boundary = cos(Tau * phase);
-    lcd->fillCircle(X, Y, Radius, cardColor());
-    for (int row = -Radius; row <= Radius; ++row) {
-        int edge = sqrt(Radius * Radius - row * row);
+    lcd->fillCircle(x, y, radius, cardColor());
+    for (int row = -radius; row <= radius; ++row) {
+        int edge = sqrt(radius * radius - row * row);
         int terminator = lround(edge * boundary);
         if (phase < 0.5 && edge > terminator) {
-            lcd->drawFastHLine(X + terminator, Y + row, edge - terminator, palette.accent);
+            lcd->drawFastHLine(x + terminator, y + row, edge - terminator, palette.accent);
         } else if (phase >= 0.5 && edge > terminator) {
-            lcd->drawFastHLine(X - edge, Y + row, edge - terminator, palette.accent);
+            lcd->drawFastHLine(x - edge, y + row, edge - terminator, palette.accent);
         }
     }
-    lcd->drawCircle(X, Y, Radius, mutedColor());
-    centerLabel(X, 82, moonPhaseName(phase), palette.text);
+    lcd->drawCircle(x, y, radius, mutedColor());
+}
+
+void drawMoonPage(time_t now) {
+    label(12, 47, "Moon", palette.text, 2);
+    if (now < EarliestValidTime) {
+        label(12, 91, "Waiting for the clock", mutedColor());
+        return;
+    }
+
+    constexpr double Tau = 6.283185307179586;
+    const double phase = moonPhase(now);
+    drawPhaseDisc(72, 120, 41, phase);
+    label(138, 79, moonPhaseName(phase), palette.accent);
     char illuminated[16];
-    snprintf(illuminated, sizeof(illuminated), "%ld%% lit", lround(50 * (1 - boundary)));
-    centerLabel(X, 92, illuminated, mutedColor());
+    snprintf(illuminated, sizeof(illuminated), "%ld%% lit", lround(50 * (1 - cos(Tau * phase))));
+    label(138, 95, illuminated, palette.text, 2);
+    char age[24];
+    snprintf(age, sizeof(age), "Age %.1f days", phase * SynodicDays);
+    label(138, 123, age, mutedColor());
+    label(138, 140, phase < 0.5 ? "Waxing" : "Waning", mutedColor());
+
+    char nextNew[16], nextFull[16];
+    formatLocalTime(nextNew, sizeof(nextNew), nextMoonPhase(now, phase, 0), "%m/%d/%Y");
+    formatLocalTime(nextFull, sizeof(nextFull), nextMoonPhase(now, phase, 0.5), "%m/%d/%Y");
+    tile(12, 173, "NEXT NEW MOON", nextNew);
+    tile(164, 173, "NEXT FULL MOON", nextFull);
+    label(12, 216, "Estimated dates in your local time zone", mutedColor());
 }
 
 void drawNow(const DisplayState &state) {
-    drawMoon(state.now);
     if (!state.weather) {
         label(12, 65, "Waiting for weather", palette.text);
         label(12, 196, state.status, palette.accent);
         return;
     }
     const Weather &weather = *state.weather;
+    drawConditionIcon(*lcd, weather.conditions, 258, 79, mutedColor(), palette.accent);
     char mainTemp[22];
     snprintf(mainTemp, sizeof(mainTemp), "%s", weather.temperature);
     if (char *separator = strstr(mainTemp, " (")) *separator = '\0';
@@ -192,22 +221,22 @@ void drawNow(const DisplayState &state) {
 
     char conditions[32];
     snprintf(conditions, sizeof(conditions), "%.29s%s", weather.conditions, strlen(weather.conditions) > 29 ? ".." : "");
-    label(12, 84, conditions, palette.accent, strlen(conditions) <= 16 ? 2 : 1);
-    tile(12, 105, "HUMIDITY", weather.humidity);
-    tile(164, 105, "DEW POINT", weather.dewpoint);
+    label(12, 90, conditions, palette.accent, strlen(conditions) <= 16 ? 2 : 1);
+    tile(12, 113, "HUMIDITY", weather.humidity);
+    tile(164, 113, "DEW POINT", weather.dewpoint);
     char wind[24];
     snprintf(wind, sizeof(wind), "%s %s", weather.windDirection, weather.windSpeed);
-    tile(12, 145, "WIND", strcmp(weather.windDirection, "Calm") == 0 ? "Calm" : wind);
-    tile(164, 145, "VISIBILITY", weather.visibility);
+    tile(12, 155, "WIND", strcmp(weather.windDirection, "Calm") == 0 ? "Calm" : wind);
+    tile(164, 155, "VISIBILITY", weather.visibility);
 
     char when[48];
     formatLocalTime(when, sizeof(when), weather.sample.observed, "Observed %m/%d/%Y %I:%M %p %Z");
-    label(12, 188, when, mutedColor());
-    label(12, 199, state.status, palette.accent);
+    label(12, 201, when, mutedColor());
+    label(12, 214, state.status, palette.accent);
 }
 
 void drawGraph(const WeatherHistory &history, time_t now, int top, bool humidity) {
-    constexpr int Left = 47, Right = 305, Height = 48;
+    constexpr int Left = 47, Right = 305, Height = 56;
     const time_t start = now - HistorySeconds;
     int low = INT16_MAX, high = INT16_MIN;
     for (const auto &sample : history.samples) {
@@ -257,10 +286,10 @@ void drawHistory(const DisplayState &state) {
         return;
     }
     drawGraph(state.history, state.now, 55, false);
-    drawGraph(state.history, state.now, 136, true);
-    label(47, 192, "24h ago", mutedColor());
-    centerLabel(176, 192, "12h ago", mutedColor());
-    label(287, 192, "Now", mutedColor());
+    drawGraph(state.history, state.now, 143, true);
+    label(47, 208, "24h ago", mutedColor());
+    centerLabel(176, 208, "12h ago", mutedColor());
+    label(287, 208, "Now", mutedColor());
 }
 
 void drawSettings(const DisplayState &state) {
@@ -285,6 +314,7 @@ void drawSettings(const DisplayState &state) {
     label(276, BrightnessTop - 10, percent, mutedColor());
     lcd->fillRoundRect(12, RefreshTop, 296, 26, 4, cardColor());
     centerLabel(160, RefreshTop + 9, "Refresh weather", palette.accent);
+    label(12, 208, "Custom colors are available in USB setup", mutedColor());
 }
 
 void drawAbout(const DisplayState &state) {
@@ -299,19 +329,44 @@ void drawAbout(const DisplayState &state) {
     label(12, 125, station, palette.text);
     label(12, 143, state.timezone, mutedColor());
     label(12, 162, state.status, palette.accent);
-    label(12, 190, "github.com/RandomArray/wifiweather-esp32", mutedColor());
+    label(12, 184, "github.com/RandomArray/wifiweather-esp32", mutedColor());
+    label(12, 208, "Swipe for pages or pull up for the menu", mutedColor());
 }
 
-void drawTabs(Page selected) {
-    lcd->fillRect(0, TabsTop, ScreenWidth, 240 - TabsTop, cardColor());
-    for (int tab = 0; tab < 4; ++tab) {
-        int left = tab * ScreenWidth / 4;
-        int right = (tab + 1) * ScreenWidth / 4;
-        bool active = tab == static_cast<int>(selected);
-        if (active) lcd->fillRect(left, TabsTop, right - left, 2, palette.accent);
-        centerLabel((left + right) / 2, TabsTop + 12, TabNames[tab], active ? palette.accent : palette.text);
+void drawMenu(Page selected) {
+    const uint16_t surface = mix(palette.background, palette.text, 12);
+    lcd->fillRoundRect(0, MenuTop, ScreenWidth, 240 - MenuTop, 12, surface);
+    lcd->fillRect(0, MenuTop + 17, ScreenWidth, 240 - MenuTop - 17, surface);
+    lcd->fillRoundRect(142, MenuTop + 6, 36, 3, 1, mutedColor());
+    label(12, MenuTop + 12, "Pages", palette.text, 2);
+    lcd->fillRoundRect(272, MenuTop + 10, 36, 22, 5, cardColor());
+    centerLabel(290, MenuTop + 17, "X", palette.text);
+    for (int index = 0; index < PageCount; ++index) {
+        const int x = MenuTileLeft + (index % 3) * MenuTileStrideX;
+        const int y = MenuTileTop + (index / 3) * MenuTileStrideY;
+        bool active = index == static_cast<int>(selected);
+        lcd->fillRoundRect(x, y, MenuTileWidth, MenuTileHeight, 6,
+                           active ? mix(surface, palette.accent, 24) : mix(surface, palette.text, 8));
+        if (active) lcd->drawRoundRect(x, y, MenuTileWidth, MenuTileHeight, 6, palette.accent);
+        lcd->setFont(&FreeSansBold9pt7b);
+        lcd->setTextSize(1);
+        lcd->setTextColor(palette.text);
+        lcd->setCursor(x + 8, y + 21);
+        lcd->print(PageLabels[index]);
+        label(x + 8, y + 31, PageDescriptions[index], active ? palette.text : mutedColor());
     }
 }
+}
+
+bool pageAtMenuPosition(int x, int y, Page &page) {
+    int col = (x - MenuTileLeft) / MenuTileStrideX;
+    int row = (y - MenuTileTop) / MenuTileStrideY;
+    int index = row * 3 + col;
+    if (x < MenuTileLeft || y < MenuTileTop || col >= 3 || index >= PageCount ||
+        (x - MenuTileLeft) % MenuTileStrideX >= MenuTileWidth ||
+        (y - MenuTileTop) % MenuTileStrideY >= MenuTileHeight) return false;
+    page = static_cast<Page>(index);
+    return true;
 }
 
 Appearance theme(unsigned index, uint8_t brightness) {
@@ -375,10 +430,13 @@ void drawDisplay(const DisplayState &state) {
     switch (state.page) {
         case Page::Now: drawNow(state); break;
         case Page::History: drawHistory(state); break;
+        case Page::Moon: drawMoonPage(state.now); break;
         case Page::Settings: drawSettings(state); break;
         case Page::About: drawAbout(state); break;
+        case Page::Count: break;
     }
-    drawTabs(state.page);
+    if (state.menuOpen) drawMenu(state.page);
+    else lcd->fillRoundRect(138, 231, 44, 3, 1, mutedColor());
 }
 
 void beginScreenshot() {

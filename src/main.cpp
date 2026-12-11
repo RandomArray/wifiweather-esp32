@@ -44,6 +44,7 @@ Settings settings{};
 StoredHistory savedHistory{};
 Appearance appearance{};
 Page page = Page::Now;
+bool menuOpen = false;
 QueueHandle_t fetchResults;
 QueueHandle_t historyResults;
 TaskHandle_t fetchTask;
@@ -235,16 +236,33 @@ bool readColor(JsonVariantConst color, uint16_t &target) {
 }
 
 const char *pageName(Page selected) {
-    constexpr const char *names[] = {"now", "history", "settings", "about"};
+    constexpr const char *names[] = {"now", "history", "moon", "settings", "about"};
     return names[static_cast<int>(selected)];
 }
 
-void handleTap() {
-    TouchPoint tap;
-    if (!readTap(tap)) return;
-    if (tap.y >= TabsTop) {
-        page = static_cast<Page>(tap.x / 80);
-        redraw = true;
+void showPage(Page selected) {
+    page = selected;
+    menuOpen = false;
+    redraw = true;
+}
+
+void setMenuOpen(bool value) {
+    menuOpen = value;
+    redraw = true;
+}
+
+void handleTap(const TouchPoint &tap) {
+    if (menuOpen) {
+        Page selected;
+        if (pageAtMenuPosition(tap.x, tap.y, selected)) {
+            showPage(selected);
+        } else if (tap.y < MenuTop || (tap.y < MenuTop + 35 && tap.x >= 265)) {
+            setMenuOpen(false);
+        }
+        return;
+    }
+    if (tap.y >= MenuEdgeTop) {
+        setMenuOpen(true);
         return;
     }
     if (page != Page::Settings || tap.x < 12 || tap.x > 307) return;
@@ -256,8 +274,42 @@ void handleTap() {
         saveAppearance(update);
     } else if (tap.y >= RefreshTop && tap.y < RefreshTop + 26 && connected && !fetching) {
         nextFetch = millis();
-        page = Page::Now;
-        redraw = true;
+        showPage(Page::Now);
+    }
+}
+
+void handleTouch() {
+    static TouchPoint start{};
+    static bool openedWhileDragging = false;
+    static int travel = 0;
+    TouchPoint point;
+    const TouchEvent event = readTouch(point);
+    if (event == TouchEvent::None) return;
+    if (event == TouchEvent::Pressed) {
+        start = point;
+        openedWhileDragging = false;
+        travel = 0;
+        return;
+    }
+
+    const int dx = point.x - start.x;
+    const int dy = point.y - start.y;
+    travel = max(travel, max(abs(dx), abs(dy)));
+    if (openedWhileDragging) return;
+    if (!menuOpen && start.y >= MenuEdgeTop - 18 && -dy >= 38 && -dy > abs(dx) + 8) {
+        setMenuOpen(true);
+        openedWhileDragging = true;
+        return;
+    }
+    if (event != TouchEvent::Released) return;
+
+    if (travel <= 18) {
+        handleTap(point);
+    } else if (menuOpen && dy >= 38 && dy > abs(dx) + 8) {
+        setMenuOpen(false);
+    } else if (!menuOpen && abs(dx) >= 52 && abs(dx) > abs(dy) + 12) {
+        const int step = dx < 0 ? 1 : PageCount - 1;
+        showPage(static_cast<Page>((static_cast<int>(page) + step) % PageCount));
     }
 }
 
@@ -272,13 +324,13 @@ void handleSerialLine() {
         char observed[36] = "none";
         if (haveWeather) formatLocalTime(observed, sizeof(observed), current.sample.observed, "%m/%d/%YT%H:%M:%S%z");
         Serial.printf("STATUS wifi=%s observation=%s source=%s beacon_rounds=%lu radio=%s station=%s timezone=%s "
-                      "page=%s history=%u background=%06lX text=%06lX accent=%06lX version=%s\n",
+                      "page=%s history=%u background=%06lX text=%06lX accent=%06lX version=%s menu=%s\n",
                       connected ? "connected" : settings.wifi.ssid[0] ? "connecting" : "unconfigured",
                       observed, preview ? "usb" : haveWeather ? "nws" : "none",
                       weatherBeaconRounds(), WiFi.getMode() == WIFI_STA ? "station-only" : "unexpected-mode",
                       settings.station, settings.timezone, pageName(page), savedHistory.history.count(time(nullptr)),
                       static_cast<unsigned long>(rgb888(appearance.background)), static_cast<unsigned long>(rgb888(appearance.text)),
-                      static_cast<unsigned long>(rgb888(appearance.accent)), FirmwareVersion);
+                      static_cast<unsigned long>(rgb888(appearance.accent)), FirmwareVersion, menuOpen ? "shown" : "hidden");
     } else if (strcmp(command, "screenshot") == 0) {
         beginScreenshot();
     } else if (strcmp(command, "wifi") == 0 || strcmp(command, "station") == 0 || strcmp(command, "timezone") == 0) {
@@ -293,10 +345,15 @@ void handleSerialLine() {
         }
     } else if (strcmp(command, "page") == 0) {
         const char *requested = request["page"] | "";
-        for (Page target : {Page::Now, Page::History, Page::Settings, Page::About}) {
+        if (strcmp(requested, "menu") == 0) {
+            setMenuOpen(true);
+            Serial.println("PAGE menu");
+            return;
+        }
+        for (int index = 0; index < PageCount; ++index) {
+            Page target = static_cast<Page>(index);
             if (strcmp(requested, pageName(target)) == 0) {
-                page = target;
-                redraw = true;
+                showPage(target);
                 Serial.printf("PAGE %s\n", requested);
                 return;
             }
@@ -375,7 +432,7 @@ void setup() {
 
 void loop() {
     readSerial();
-    handleTap();
+    handleTouch();
     uint32_t now = millis();
     bool online = WiFi.status() == WL_CONNECTED;
     if (online != connected) {
@@ -430,7 +487,7 @@ void loop() {
     if (!streamScreenshot()) {
         if (redraw || status != previousStatus) {
             drawDisplay({settings.station, settings.timezone, haveWeather ? &current : nullptr, savedHistory.history,
-                         appearance, status, displayTime, page});
+                         appearance, status, displayTime, page, menuOpen});
             previousStatus = status;
             redraw = false;
             previousMinute = minute;

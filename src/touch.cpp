@@ -25,18 +25,28 @@ void beginTouch() {
     touchSpi.begin(25, 39, 32, Select);
 }
 
-bool readTap(TouchPoint &point) {
+TouchEvent readTouch(TouchPoint &point) {
     static uint32_t pressedAt = 0;
+    static uint32_t releasedAt = 0;
     static uint32_t lastSample = 0;
     static bool pressed = false;
-    if (digitalRead(Interrupt) == HIGH) {
-        pressedAt = 0;
-        pressed = false;
-        return false;
-    }
+    static TouchPoint lastPoint{};
     const uint32_t now = millis();
+    if (digitalRead(Interrupt) == HIGH) {
+        if (!releasedAt) releasedAt = now;
+        if (now - releasedAt >= 25) {
+            pressedAt = 0;
+            if (pressed) {
+                pressed = false;
+                point = lastPoint;
+                return TouchEvent::Released;
+            }
+        }
+        return TouchEvent::None;
+    }
+    releasedAt = 0;
     if (!pressedAt) pressedAt = now;
-    if (pressed || now - pressedAt < 35 || now - lastSample < 40) return false;
+    if (now - pressedAt < 25 || now - lastSample < 16) return TouchEvent::None;
     lastSample = now;
 
     touchSpi.beginTransaction(SPISettings(1500000, MSBFIRST, SPI_MODE0));
@@ -54,13 +64,15 @@ bool readTap(TouchPoint &point) {
 
     int rawX = median(x[0], x[1], x[2]);
     int rawY = median(y[0], y[1], y[2]);
-    if (z1 + 4095 - z2 < 350 || rawX < 100 || rawX > 4000 || rawY < 100 || rawY > 4000) return false;
+    if (z1 + 4095 - z2 < 350 || rawX < 100 || rawX > 4000 || rawY < 100 || rawY > 4000) return TouchEvent::None;
     for (int i = 0; i < 3; ++i) {
-        if (abs(x[i] - rawX) > 160 || abs(y[i] - rawY) > 160) return false;
+        if (abs(x[i] - rawX) > 160 || abs(y[i] - rawY) > 160) return TouchEvent::None;
     }
     // Convert portrait controller coordinates into LCD rotation 1.
     point.x = constrain(map(rawY, 192, 3650, 0, 319), 0L, 319L);
     point.y = constrain(map(rawX, 235, 3820, 0, 239), 0L, 239L);
+    lastPoint = point;
+    if (pressed) return TouchEvent::Moved;
     pressed = true;
-    return true;
+    return TouchEvent::Pressed;
 }
