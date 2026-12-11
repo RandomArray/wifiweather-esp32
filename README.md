@@ -1,6 +1,6 @@
 # WiFiWeather for ESP32
 
-This port uses the USB-C ESP32-32E 240×320 resistive-touch board. It reads the KMYF observation from the National Weather Service over HTTPS every 15 minutes and shows it on the LCD. The ESP32 advertises seven weather SSIDs on its current 2.4 GHz channel. They show as locked in Wi-Fi scans. The board runs in station-only mode, so the weather names cannot be joined and have no passwords. This project is a port of the [original WiFiWeather for Onion Omega](https://github.com/RandomArray/wifiweather).
+This port uses the USB-C ESP32-32E 240×320 resistive-touch board. It fetches the latest observation from your chosen National Weather Service station over HTTPS every 15 minutes and shows it on the LCD. Observation dates use `MM/DD/YYYY`. The ESP32 advertises seven weather SSIDs on its current 2.4 GHz channel. They show as locked in Wi-Fi scans. The board runs in station-only mode, so the weather names cannot be joined and have no passwords. This project is a port of the [original WiFiWeather for Onion Omega](https://github.com/RandomArray/wifiweather).
 
 ![WiFiWeather LCD showing the temperature, conditions, humidity, dew point, wind, and visibility](docs/wifiweather-lcd.png)
 
@@ -31,7 +31,9 @@ Check that the two SHA-256 hashes match before uploading. Keep the original flas
 .\.venv\Scripts\python tools/setup_board.py COM7 status
 ```
 
-Enter a 2.4 GHz Wi-Fi network and its password at the local prompt. The board saves those settings in flash and reconnects after a restart. Use the same command to change networks. Run `tools/setup_board.py COM7 preview` with the same Python interpreter to send a NOAA observation from the PC to an unconfigured board for a temporary LCD and SSID check. Resetting the board clears the preview.
+Enter your 2.4 GHz Wi-Fi network, password, and NOAA station code. Press Enter at the station prompt to keep the current code. New boards default to `KMYF`. The board saves the settings in flash and reconnects after a restart. To change just the station, run `tools/setup_board.py COM7 station` with the same Python interpreter. [National Weather Service API documentation](https://www.weather.gov/documentation/services-web-api)
+
+Run `tools/setup_board.py COM7 preview` to send an observation for the saved station from the PC to an unconfigured board for a temporary LCD and SSID check. Resetting the board clears the preview.
 
 ## Take an LCD screenshot
 

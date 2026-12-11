@@ -2,7 +2,8 @@
 
 #include <ArduinoJson.h>
 
-constexpr char Station[] = "KMYF";
+constexpr char DefaultStation[] = "KMYF";
+constexpr unsigned StationCodeLength = 16;
 constexpr unsigned WeatherNameCount = 7;
 
 struct Weather {
@@ -21,5 +22,5 @@ struct WeatherNames {
 };
 
 bool parseObservation(JsonObjectConst properties, Weather &weather);
-bool fetchWeather(Weather &weather);
-WeatherNames weatherNames(const Weather &weather);
+bool fetchWeather(const char *station, Weather &weather);
+WeatherNames weatherNames(const char *station, const Weather &weather);

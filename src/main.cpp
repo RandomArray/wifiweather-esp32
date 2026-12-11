@@ -19,13 +19,18 @@ struct Credentials {
     char password[65];
 };
 
+struct Settings {
+    Credentials wifi;
+    char station[StationCodeLength + 1];
+};
+
 struct FetchResult {
     bool success;
     Weather weather;
 };
 
 Preferences preferences;
-Credentials credentials{};
+Settings settings{};
 QueueHandle_t fetchResults;
 TaskHandle_t fetchTask;
 Weather current{};
@@ -47,14 +52,14 @@ void runWeatherFetch(void *) {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         FetchResult result{};
-        result.success = fetchWeather(result.weather);
+        result.success = fetchWeather(settings.station, result.weather);
         xQueueOverwrite(fetchResults, &result);
     }
 }
 
 void showWeather(const Weather &weather, bool fromUsb) {
     current = weather;
-    names = weatherNames(weather);
+    names = weatherNames(settings.station, weather);
     haveWeather = true;
     preview = fromUsb;
     lastReading = millis();
@@ -65,7 +70,7 @@ void showWeather(const Weather &weather, bool fromUsb) {
     }
 }
 
-bool configureWifi(JsonObjectConst request) {
+bool readWifiCredentials(JsonObjectConst request, Credentials &wifi) {
     auto ssid = request["ssid"].as<JsonString>();
     auto password = request["password"].as<JsonString>();
     if (ssid.isNull() || password.isNull() || strlen(ssid.c_str()) != ssid.size() ||
@@ -76,10 +81,67 @@ bool configureWifi(JsonObjectConst request) {
     if (password.size() == 64 && strspn(password.c_str(), "0123456789abcdefABCDEF") != 64) {
         return false;
     }
-    Credentials update{};
-    memcpy(update.ssid, ssid.c_str(), ssid.size());
-    memcpy(update.password, password.c_str(), password.size());
-    return preferences.putBytes("wifi", &update, sizeof(update)) == sizeof(update);
+    wifi = {};
+    memcpy(wifi.ssid, ssid.c_str(), ssid.size());
+    memcpy(wifi.password, password.c_str(), password.size());
+    return true;
+}
+
+bool normalizeStation(const char *code, size_t length, char *out) {
+    if (!code || length == 0 || length > StationCodeLength) {
+        return false;
+    }
+    for (size_t index = 0; index < length; ++index) {
+        char letter = code[index];
+        if (letter >= 'a' && letter <= 'z') {
+            letter += 'A' - 'a';
+        }
+        if (!(letter >= 'A' && letter <= 'Z') && !(letter >= '0' && letter <= '9')) {
+            return false;
+        }
+        out[index] = letter;
+    }
+    out[length] = '\0';
+    return true;
+}
+
+void loadSettings() {
+    preferences.begin("wifiweather", false);
+    if (preferences.getBytesLength("settings") == sizeof(settings)) {
+        preferences.getBytes("settings", &settings, sizeof(settings));
+    } else if (preferences.getBytesLength("wifi") == sizeof(settings.wifi)) {
+        // Firmware v0.1.0 stored the Wi-Fi credentials alone.
+        preferences.getBytes("wifi", &settings.wifi, sizeof(settings.wifi));
+    }
+    settings.wifi.ssid[sizeof(settings.wifi.ssid) - 1] = '\0';
+    settings.wifi.password[sizeof(settings.wifi.password) - 1] = '\0';
+    settings.station[StationCodeLength] = '\0';
+    if (!normalizeStation(settings.station, strlen(settings.station), settings.station)) {
+        strcpy(settings.station, DefaultStation);
+    }
+}
+
+void saveSettings(JsonObjectConst request, bool changeWifi) {
+    Settings update = settings;
+    if (changeWifi && !readWifiCredentials(request, update.wifi)) {
+        Serial.println("FIELD ERROR: invalid Wi-Fi details");
+        return;
+    }
+    JsonVariantConst station = request["station"];
+    if (!changeWifi || !station.isNull()) {
+        JsonString code = station.as<JsonString>();
+        if (!normalizeStation(code.c_str(), code.size(), update.station)) {
+            Serial.println("FIELD ERROR: station code must contain 1 to 16 ASCII letters or digits");
+            return;
+        }
+    }
+    if (preferences.putBytes("settings", &update, sizeof(update)) != sizeof(update)) {
+        Serial.println("FIELD ERROR: could not save board settings");
+        return;
+    }
+    Serial.println(changeWifi ? "WIFI SAVED" : "STATION SAVED");
+    Serial.flush();
+    ESP.restart();
 }
 
 void handleSerialLine() {
@@ -90,26 +152,25 @@ void handleSerialLine() {
     }
     const char *command = request["command"] | "";
     if (strcmp(command, "status") == 0) {
-        Serial.printf("STATUS wifi=%s observation=%s source=%s beacon_rounds=%lu radio=%s\n",
-                      connected ? "connected" : credentials.ssid[0] ? "connecting" : "unconfigured",
+        Serial.printf("STATUS wifi=%s observation=%s source=%s beacon_rounds=%lu radio=%s station=%s\n",
+                      connected ? "connected" : settings.wifi.ssid[0] ? "connecting" : "unconfigured",
                       haveWeather ? current.observed : "none", preview ? "usb" : haveWeather ? "nws" : "none",
-                      weatherBeaconRounds(), WiFi.getMode() == WIFI_STA ? "station-only" : "unexpected-mode");
+                      weatherBeaconRounds(), WiFi.getMode() == WIFI_STA ? "station-only" : "unexpected-mode",
+                      settings.station);
     } else if (strcmp(command, "screenshot") == 0) {
         beginScreenshot();
     } else if (strcmp(command, "wifi") == 0) {
-        if (!configureWifi(request.as<JsonObjectConst>())) {
-            Serial.println("FIELD ERROR: Wi-Fi details invalid or could not be saved");
-            return;
-        }
-        Serial.println("WIFI SAVED");
-        Serial.flush();
-        ESP.restart();
+        saveSettings(request.as<JsonObjectConst>(), true);
+    } else if (strcmp(command, "station") == 0) {
+        saveSettings(request.as<JsonObjectConst>(), false);
     } else if (strcmp(command, "preview") == 0) {
         Weather weather{};
-        if (!credentials.ssid[0] && parseObservation(request["properties"].as<JsonObjectConst>(), weather)) {
+        const char *station = request["station"] | DefaultStation;
+        if (!settings.wifi.ssid[0] && strcmp(station, settings.station) == 0 &&
+            parseObservation(request["properties"].as<JsonObjectConst>(), weather)) {
             showWeather(weather, true);
         } else {
-            Serial.println("FIELD ERROR: preview needs a valid observation and unconfigured Wi-Fi");
+            Serial.println("FIELD ERROR: preview needs a valid observation for the saved station and unconfigured Wi-Fi");
         }
     } else {
         Serial.println("FIELD ERROR: unknown command");
@@ -139,7 +200,7 @@ void readSerial() {
 
 const char *displayStatus(bool advertising) {
     if (preview) return advertising ? "USB preview   |   7 weather SSIDs" : "USB preview expired";
-    if (!credentials.ssid[0]) return "Set up Wi-Fi over USB";
+    if (!settings.wifi.ssid[0]) return "Set up Wi-Fi over USB";
     if (!connected) return haveWeather ? "Wi-Fi offline   |   Last reading" : "Joining Wi-Fi";
     if (fetchFailed) return haveWeather ? "Retrying NOAA   |   Last reading" : "NOAA unavailable   |   Retrying";
     if (haveWeather) return advertising ? "7 weather SSIDs   |   NOAA" : "Last reading   |   SSIDs paused";
@@ -151,21 +212,16 @@ void setup() {
     Serial.setTxBufferSize(2048);
     Serial.begin(115200);
     beginDisplay();
-    preferences.begin("wifiweather", false);
-    if (preferences.getBytesLength("wifi") == sizeof(credentials)) {
-        preferences.getBytes("wifi", &credentials, sizeof(credentials));
-        credentials.ssid[sizeof(credentials.ssid) - 1] = '\0';
-        credentials.password[sizeof(credentials.password) - 1] = '\0';
-    }
+    loadSettings();
 
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
     WiFi.setAutoReconnect(true);
     beginWeatherBeacons();
-    if (credentials.ssid[0]) {
-        WiFi.setMinSecurity(credentials.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN);
-        WiFi.begin(credentials.ssid, credentials.password);
+    if (settings.wifi.ssid[0]) {
+        WiFi.setMinSecurity(settings.wifi.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN);
+        WiFi.begin(settings.wifi.ssid, settings.wifi.password);
     } else {
         esp_wifi_set_channel(6, WIFI_SECOND_CHAN_NONE);
     }
@@ -215,7 +271,7 @@ void loop() {
     const char *status = displayStatus(advertising);
     static const char *previousStatus = nullptr;
     if (!streamScreenshot() && (redraw || status != previousStatus)) {
-        drawDisplay(haveWeather ? &current : nullptr, status, advertising);
+        drawDisplay(settings.station, haveWeather ? &current : nullptr, status, advertising);
         previousStatus = status;
         redraw = false;
     }

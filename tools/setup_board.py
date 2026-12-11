@@ -36,19 +36,28 @@ def wait_for(port, prefix, timeout=5):
     raise SystemExit("WiFiWeather did not reply. Check the COM port and close other serial monitors.")
 
 
-def prompt_credentials():
+def prompt_station(current):
+    station = input(f"NOAA weather station code [{current}]: ").strip()
+    if not station:
+        return current
+    if len(station) > 16 or not station.isascii() or not station.isalnum():
+        raise SystemExit("Station code must contain 1 to 16 ASCII letters or digits.")
+    return station.upper()
+
+
+def prompt_credentials(current_station):
     ssid = input("2.4 GHz Wi-Fi network name: ")
     password = getpass("Wi-Fi password (empty for an open network): ")
     if not 1 <= len(ssid.encode("utf-8")) <= 32:
         raise SystemExit("The network name must contain 1 to 32 bytes.")
     if password and not 8 <= len(password.encode("utf-8")) <= 64:
         raise SystemExit("The password must contain 8 to 64 bytes.")
-    return {"command": "wifi", "ssid": ssid, "password": password}
+    return {"command": "wifi", "ssid": ssid, "password": password, "station": prompt_station(current_station)}
 
 
-def get_preview():
+def get_preview(station):
     request = Request(
-        "https://api.weather.gov/stations/KMYF/observations/latest",
+        f"https://api.weather.gov/stations/{station}/observations/latest",
         headers={"User-Agent": "WiFiWeather/1.0 (https://github.com/RandomArray/wifiweather)"},
     )
     with urlopen(request, timeout=12) as response:
@@ -57,30 +66,36 @@ def get_preview():
         "timestamp", "textDescription", "temperature", "dewpoint", "relativeHumidity",
         "windSpeed", "windDirection", "visibility",
     )
-    return {"command": "preview", "properties": {key: properties.get(key) for key in fields}}
+    return {"command": "preview", "station": station, "properties": {key: properties.get(key) for key in fields}}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="Serial port, for example COM7")
-    parser.add_argument("action", choices=("wifi", "status", "preview"))
+    parser.add_argument("action", choices=("wifi", "station", "status", "preview"))
     args = parser.parse_args()
-    if args.action == "wifi":
-        command, reply = prompt_credentials(), "WIFI SAVED"
-    elif args.action == "preview":
-        command, reply = get_preview(), "Weather observation "
-    else:
-        command, reply = {"command": "status"}, "STATUS "
 
     with open_board(args.port) as port:
         send(port, {"command": "status"})
-        wait_for(port, "STATUS ")
-        if args.action != "status":
-            send(port, command)
-            wait_for(port, reply)
-            if args.action == "preview":
-                for _ in range(7):
-                    wait_for(port, "SSID ")
+        status = dict(field.split("=", 1) for field in wait_for(port, "STATUS ").split()[1:])
+        if args.action == "status":
+            return
+
+        station = status.get("station")
+        if args.action == "preview":
+            command, reply = get_preview(station or "KMYF"), "Weather observation "
+        elif not station:
+            raise SystemExit("Update the board firmware to configure its weather station.")
+        elif args.action == "wifi":
+            command, reply = prompt_credentials(station), "WIFI SAVED"
+        else:
+            command, reply = {"command": "station", "station": prompt_station(station)}, "STATION SAVED"
+
+        send(port, command)
+        wait_for(port, reply)
+        if args.action == "preview":
+            for _ in range(7):
+                wait_for(port, "SSID ")
 
 
 if __name__ == "__main__":

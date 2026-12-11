@@ -159,11 +159,11 @@ void beginDisplay() {
     Serial.printf("LCD ready (%s, %dx%d)\n", sitronix ? "ST7789" : "ILI9341", lcd->width(), lcd->height());
 }
 
-void drawDisplay(const Weather *weather, const char *status, bool ready) {
+void drawDisplay(const char *station, const Weather *weather, const char *status, bool ready) {
     lcd->fillScreen(Background);
     lcd->fillRect(0, 0, ScreenWidth, 29, Card);
     label(12, 7, "WiFiWeather", White, 2);
-    label(262, 10, Station, Accent);
+    label(ScreenWidth - 12 - 6 * strlen(station), 10, station, Accent);
 
     if (weather) {
         char mainTemp[22];
