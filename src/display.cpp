@@ -1,15 +1,19 @@
 #include "display.h"
+#include "solar_cache.h"
 #include "clock.h"
 #include "condition_icon.h"
 #include "version.h"
+#include "gif_decoder.h"
 
 #include <Adafruit_ILI9341.h>
 #include <Adafruit_ST7789.h>
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <SPI.h>
+#include <TJpg_Decoder.h>
 #include <mbedtls/base64.h>
 #include <cmath>
+#include <new>
 
 namespace {
 constexpr int Clock = 14;
@@ -20,14 +24,21 @@ constexpr int DataCommand = 2;
 constexpr int Backlight = 21;
 constexpr int ScreenWidth = 320;
 constexpr int BacklightChannel = 0;
-constexpr const char *PageLabels[] = {"Now", "History", "Moon", "Settings", "About"};
-constexpr const char *PageDescriptions[] = {"Weather now", "24-hour graphs", "Lunar details", "Colors & light", "Device info"};
+constexpr const char *PageLabels[] = {"Now", "History", "Moon", "Solar", "Satellite", "Radar", "Settings", "About"};
+constexpr const char *PageDescriptions[] = {"Weather now", "24-hour graphs", "Lunar details", "Sun & Kp", "Local clouds",
+                                            "Rain & storms", "Network & UI", "Device info"};
+static_assert(sizeof(PageLabels) / sizeof(PageLabels[0]) == PageCount, "menu labels");
+static_assert(sizeof(PageDescriptions) / sizeof(PageDescriptions[0]) == PageCount, "menu descriptions");
 constexpr int MenuTileLeft = 12;
 constexpr int MenuTileTop = 126;
 constexpr int MenuTileWidth = 96;
-constexpr int MenuTileHeight = 48;
+constexpr int MenuTileHeight = 32;
 constexpr int MenuTileStrideX = 100;
-constexpr int MenuTileStrideY = 53;
+constexpr int MenuTileStrideY = 34;
+constexpr int SolarImageX = SolarImageLeft;
+constexpr int SolarImageY = SolarImageTop;
+constexpr int SolarImageSize = SolarImageSide;
+constexpr int SolarSourceSize = 256;
 constexpr const char *ThemeNames[] = {"Ocean", "Slate", "Forest", "Paper"};
 Appearance palette{};
 
@@ -293,8 +304,7 @@ void drawHistory(const DisplayState &state) {
 }
 
 void drawSettings(const DisplayState &state) {
-    label(12, 45, "TIME ZONE", mutedColor());
-    label(12, 58, state.timezone, palette.text);
+    label(12, 59, state.setup.notice ? state.setup.notice : "Theme, brightness, and manual refresh", mutedColor());
     label(12, ThemesTop - 10, "COLORS", mutedColor());
     for (unsigned i = 0; i < ThemeCount; ++i) {
         const int x = 12 + 76 * i;
@@ -314,7 +324,236 @@ void drawSettings(const DisplayState &state) {
     label(276, BrightnessTop - 10, percent, mutedColor());
     lcd->fillRoundRect(12, RefreshTop, 296, 26, 4, cardColor());
     centerLabel(160, RefreshTop + 9, "Refresh weather", palette.accent);
-    label(12, 208, "Custom colors are available in USB setup", mutedColor());
+    lcd->fillRoundRect(12, SlideshowLinkTop, 296, 24, 4, cardColor());
+    centerLabel(160, SlideshowLinkTop + 8, "Slideshow  >", palette.accent);
+}
+
+void drawSlideshow(const DisplayState &state) {
+    label(12, 59, state.setup.notice ? state.setup.notice : "Your own little observatory.", mutedColor());
+    lcd->fillRoundRect(12, SlideshowToggleTop, 296, 36, 5, cardColor());
+    label(24, SlideshowToggleTop + 10, "AUTO CYCLE", palette.text, 2);
+    label(260, SlideshowToggleTop + 13, state.slideshow.enabled ? "ON" : "OFF", palette.accent);
+    label(12, 108, "SECONDS PER SCREEN", mutedColor());
+    lcd->fillRoundRect(12, SlideshowIntervalTop, 68, 34, 5, cardColor());
+    centerLabel(46, SlideshowIntervalTop + 13, "- 5", palette.accent);
+    lcd->fillRoundRect(240, SlideshowIntervalTop, 68, 34, 5, cardColor());
+    centerLabel(274, SlideshowIntervalTop + 13, "+ 5", palette.accent);
+    char seconds[12];
+    snprintf(seconds, sizeof(seconds), "%u sec", state.slideshow.seconds);
+    label(160 - 6 * strlen(seconds), SlideshowIntervalTop + 10, seconds, palette.text, 2);
+    unsigned selected = 0;
+    for (unsigned i = 0; i < SlideCount; ++i) selected += bool(state.slideshow.screens & (1U << i));
+    char choices[24];
+    snprintf(choices, sizeof(choices), "Screens %u/%u  >", selected, SlideCount);
+    lcd->fillRoundRect(12, SlideshowScreensTop, SlideshowBarLeft - 20, 26, 4, cardColor());
+    centerLabel((12 + SlideshowBarLeft - 8) / 2, SlideshowScreensTop + 9, choices, palette.accent);
+    lcd->fillRoundRect(SlideshowBarLeft, SlideshowScreensTop, 308 - SlideshowBarLeft, 26, 4, cardColor());
+    centerLabel((SlideshowBarLeft + 308) / 2, SlideshowScreensTop + 9,
+                state.slideshow.bar ? "Timer bar ON" : "Timer bar OFF",
+                state.slideshow.bar ? palette.accent : mutedColor());
+    lcd->fillRoundRect(12, SlideshowStartTop, 296, 34, 5, cardColor());
+    centerLabel(160, SlideshowStartTop + 13, "Start tour  >", palette.accent);
+}
+
+void drawSlideChoices(const DisplayState &state) {
+    label(12, 59, state.setup.notice ? state.setup.notice : "Tap to include or skip. Keep at least one.", mutedColor());
+    for (unsigned row = 0; row < 4 && row + state.setup.offset < SlideCount; ++row) {
+        unsigned index = row + state.setup.offset;
+        int y = 69 + row * 32;
+        bool selected = state.slideshow.screens & (1U << index);
+        lcd->fillRoundRect(12, y, 296, 29, 4, cardColor());
+        label(22, y + 7, selected ? "[x]" : "[ ]", selected ? palette.accent : mutedColor(), 2);
+        label(68, y + 10, SlideViews[index].name, palette.text);
+    }
+    if (state.setup.offset) {
+        lcd->fillRoundRect(12, 199, 62, 24, 4, cardColor());
+        centerLabel(43, 207, "< Prev", palette.accent);
+    }
+    if (state.setup.offset + 4 < SlideCount) {
+        lcd->fillRoundRect(79, 199, 71, 24, 4, cardColor());
+        centerLabel(114, 207, "Next >", palette.accent);
+    }
+}
+ImageLayout jpegLayout{};
+int jpegSize = 0;
+
+bool imagePixels(int16_t x, int16_t y, uint16_t width, uint16_t height, uint16_t *pixels) {
+    ImageLayout paint{};
+    uint16_t block[24 * 24];
+    if (!scaleImageBlock(jpegLayout, jpegSize, {x, y, width, height}, pixels, block, 576, paint)) {
+        Serial.println("JPEG image block scaling failed");
+        return false;
+    }
+    if (paint.width && paint.height) lcd->drawRGBBitmap(paint.x, paint.y, block, paint.width, paint.height);
+    return true;
+}
+
+void drawSolar(const DisplayState &state) {
+    const SolarFrame &frame = state.solar;
+    const bool ready = frame.jpeg && frame.band == state.solarBand;
+    if (state.solarFull) {
+        // Full screen: the 256 px source shrinks slightly to 240 px so the whole disc stays visible.
+        lcd->fillScreen(0);
+        if (ready) {
+            jpegLayout = {40, 0, 240, 240};
+            jpegSize = SolarSourceSize;
+            if (TJpgDec.drawJpg(0, 0, frame.jpeg, frame.size) != JDR_OK) label(100, 115, "Image decode failed", 0xffff);
+        } else {
+            label(90, 115, state.solarStatus ? state.solarStatus : "Loading image...", 0xffff);
+        }
+        char text[26];
+        snprintf(text, sizeof(text), "SDO %s", solarBandName(state.solarBand));
+        label(3, 3, text, 0xffff);
+        label(3, 14, solarBandDetail(state.solarBand), 0xbdf7);
+        snprintf(text, sizeof(text), "Kp %.2f", frame.kp);
+        if (frame.kpTime) label(317 - 6 * strlen(text), 3, text, 0xffff);
+        label(317 - 6 * 9, 14, "tap: back", 0xbdf7);
+        if (ready) {
+            formatLocalTime(text, sizeof(text), frame.fetched, "%I:%M %p");
+            label(317 - 6 * strlen(text), 229, text, 0xbdf7);
+        }
+        return;
+    }
+    lcd->fillRect(SolarImageX, SolarImageY, SolarImageSize, SolarImageSize, 0);
+    if (ready) {
+        jpegLayout = {SolarImageX, SolarImageY, SolarImageSize, SolarImageSize};
+        jpegSize = SolarSourceSize;
+        uint16_t width = 0, height = 0;
+        TJpgDec.getJpgSize(&width, &height, frame.jpeg, frame.size);
+        if (width != SolarSourceSize || height != SolarSourceSize ||
+            TJpgDec.drawJpg(0, 0, frame.jpeg, frame.size) != JDR_OK) {
+            label(20, 103, "Image decode failed", 0xffff);
+        }
+    } else {
+        const char *status = state.solarStatus ? state.solarStatus : "Loading image...";
+        label(18, 103, status, 0xffff);
+    }
+    label(174, 42, "NASA SDO", palette.accent);
+    label(174, 56, solarBandDetail(state.solarBand), palette.text);
+    if (frame.jpeg && frame.band == state.solarBand) {
+        char age[25];
+        formatLocalTime(age, sizeof(age), frame.fetched, "Fetched %I:%M %p");
+        label(174, 68, age, mutedColor());
+    }
+    label(174, 87, "NOAA SWPC", palette.accent);
+    char reading[26];
+    snprintf(reading, sizeof(reading), "Est. Kp %.2f", frame.kp);
+    label(174, 101, frame.kpTime ? reading : "Est. Kp unavailable", palette.text);
+    if (frame.kpTime) {
+        formatLocalTime(reading, sizeof(reading), frame.kpTime, "%m/%d/%Y %I:%M %p");
+        label(174, 113, reading, mutedColor());
+    }
+    snprintf(reading, sizeof(reading), "Latest flare %s", frame.flare);
+    label(174, 132, frame.flare[0] ? reading : "Flare unavailable", palette.text);
+    if (frame.flare[0]) {
+        formatLocalTime(reading, sizeof(reading), frame.flareTime, "%m/%d/%Y %I:%M %p");
+        label(174, 144, reading, mutedColor());
+    }
+    label(174, 172, state.solarStatus ? state.solarStatus : "Cached / 15m refresh", mutedColor());
+    label(174, 184, "Tap sun to enlarge", mutedColor());
+    for (unsigned i = 0; i < SolarBandCount; ++i) {
+        int x = 12 + i * 76;
+        const bool selected = i == state.solarBand;
+        lcd->fillRoundRect(x, SolarFiltersTop, 68, 22, 4,
+                           selected ? mix(cardColor(), palette.accent, 24) : cardColor());
+        centerLabel(x + 34, SolarFiltersTop + 7, solarBandName(i), selected ? palette.accent : palette.text);
+    }
+}
+
+void drawSatellite(const DisplayState &state) {
+    const auto &frame = state.satellite;
+    lcd->fillScreen(0);
+    if (frame.size && frame.region >= 0 && frame.region < int(SatelliteRegionCount)) {
+        jpegLayout = imageLayout(frame.pixels, frame.pixels, state.satelliteFit);
+        jpegSize = frame.pixels;
+        File file = openSatelliteImage(frame);
+        if (!file || TJpgDec.drawFsJpg(0, 0, file) != JDR_OK) {
+            label(50, 110, "Satellite cache/decode failed", 0xffff);
+        }
+        const auto &region = SatelliteRegions[frame.region];
+        char title[55], timestamp[64], fetched[16];
+        snprintf(title, sizeof(title), "NOAA GOES-%u / %s", region.goes, region.name);
+        lcd->fillRect(0, 0, 320, 12, 0);
+        label(4, 2, title, 0xffff);
+        formatLocalTime(fetched, sizeof(fetched), frame.fetched, "%I:%M%p");
+        if (strlen(frame.imageTime) >= 25) {
+            snprintf(timestamp, sizeof(timestamp), "File %.2s%.3s %.5sZ / fetched %s / tap:%s",
+                     frame.imageTime + 5, frame.imageTime + 8, frame.imageTime + 17, fetched,
+                     state.satelliteFit ? "fill" : "fit");
+        } else {
+            snprintf(timestamp, sizeof(timestamp), "Fetched %s / tap to %s", fetched, state.satelliteFit ? "fill" : "fit");
+        }
+        lcd->fillRect(0, 213, 320, 12, 0);
+        label(4, 215, timestamp, 0xffff);
+        if (state.satelliteStatus) {
+            lcd->fillRect(0, 201, 320, 12, 0);
+            label(4, 203, state.satelliteStatus, 0xffff);
+        }
+    } else {
+        label(20, 90, "NOAA regional satellite", 0xffff, 2);
+        label(20, 119, state.satelliteStatus ? state.satelliteStatus : "Loading image...", 0xffff);
+        label(20, 138, "Uses the weather station's location", 0xffff);
+    }
+}
+
+struct FileGif : GifSource {
+    File &file;
+    explicit FileGif(File &value) : file(value) {}
+    int read(uint8_t *data, size_t size) override { return int(file.read(data, size)); }
+};
+
+struct RadarPaint {
+    RadarView view;
+    uint16_t line[320];
+};
+
+void paintRadarRow(void *context, const GifInfo &info, unsigned y, const uint8_t *indices) {
+    auto &paint = *static_cast<RadarPaint *>(context);
+    int line = radarRow(paint.view, y, indices, info, paint.line);
+    if (line >= 0) lcd->drawRGBBitmap(paint.view.x, line, paint.line, paint.view.width, 1);
+}
+
+void drawRadar(const DisplayState &state) {
+    const auto &frame = state.radar;
+    lcd->fillScreen(0);
+    if (!frame.size) {
+        label(20, 90, "NWS rain radar", 0xffff, 2);
+        label(20, 119, state.radarStatus ? state.radarStatus : "Loading radar...", 0xffff);
+        label(20, 138, "Nearest NEXRAD to the weather station", 0xffff);
+        return;
+    }
+    File file = openRadarImage(frame);
+    auto *paint = new (std::nothrow) RadarPaint{radarView(frame.width, frame.height, state.radarZoom), {}};
+    GifStatus result = GifStatus::Io;
+    if (file && paint) {
+        FileGif source(file);
+        result = decodeGif(source, paintRadarRow, paint);
+    } else if (!paint) {
+        result = GifStatus::Memory;
+    }
+    delete paint;
+    if (result != GifStatus::Ok) {
+        Serial.printf("Radar decode failed (%d)\n", int(result));
+        lcd->fillRect(40, 108, 240, 22, 0);
+        label(50, 115, "Radar cache/decode failed", 0xffff);
+    }
+    char title[48], timestamp[64], fetched[16];
+    snprintf(title, sizeof(title), "NWS radar %s / tap: %s", frame.site, state.radarZoom ? "wide" : "zoom");
+    lcd->fillRect(0, 0, 320, 12, 0);
+    label(4, 2, title, 0xffff);
+    formatLocalTime(fetched, sizeof(fetched), frame.fetched, "%I:%M%p");
+    if (strlen(frame.imageTime) >= 25) {
+        snprintf(timestamp, sizeof(timestamp), "Sweep %.2s%.3s %.5sZ / fetched %s",
+                 frame.imageTime + 5, frame.imageTime + 8, frame.imageTime + 17, fetched);
+    } else {
+        snprintf(timestamp, sizeof(timestamp), "Fetched %s", fetched);
+    }
+    lcd->fillRect(0, 213, 320, 12, 0);
+    label(4, 215, timestamp, 0xffff);
+    if (state.radarStatus) {
+        lcd->fillRect(0, 201, 320, 12, 0);
+        label(4, 203, state.radarStatus, 0xffff);
+    }
 }
 
 void drawAbout(const DisplayState &state) {
@@ -351,9 +590,9 @@ void drawMenu(Page selected) {
         lcd->setFont(&FreeSansBold9pt7b);
         lcd->setTextSize(1);
         lcd->setTextColor(palette.text);
-        lcd->setCursor(x + 8, y + 21);
+        lcd->setCursor(x + 8, y + 15);
         lcd->print(PageLabels[index]);
-        label(x + 8, y + 31, PageDescriptions[index], active ? palette.text : mutedColor());
+        label(x + 8, y + 21, PageDescriptions[index], active ? palette.text : mutedColor());
     }
 }
 }
@@ -398,6 +637,9 @@ void beginDisplay() {
     ledcSetup(BacklightChannel, 12000, 8);
     ledcAttachPin(Backlight, BacklightChannel);
     setDisplayBrightness(255);
+    TJpgDec.setJpgScale(1);
+    TJpgDec.setSwapBytes(false);
+    TJpgDec.setCallback(imagePixels);
     Serial.printf("LCD ready (%s, %dx%d)\n", sitronix ? "ST7789" : "ILI9341", lcd->width(), lcd->height());
 }
 
@@ -424,20 +666,56 @@ void drawClock(time_t now) {
 void drawDisplay(const DisplayState &state) {
     palette = state.appearance;
     lcd->fillScreen(palette.background);
-    lcd->fillRect(0, 0, ScreenWidth, 34, cardColor());
-    label(12, 4, state.station, palette.accent, 2);
-    drawClock(state.now);
+    if (!fullImagePage(state.page, state.solarFull)) {
+        lcd->fillRect(0, 0, ScreenWidth, 34, cardColor());
+        label(12, 4, state.station, palette.accent, 2);
+        drawClock(state.now);
+    }
     switch (state.page) {
         case Page::Now: drawNow(state); break;
         case Page::History: drawHistory(state); break;
         case Page::Moon: drawMoonPage(state.now); break;
-        case Page::Settings: drawSettings(state); break;
+        case Page::Solar: drawSolar(state); break;
+        case Page::Satellite: drawSatellite(state); break;
+        case Page::Radar: drawRadar(state); break;
+        case Page::Settings:
+            drawDeviceSetup(*lcd, state.setup, state.station, state.timezone, state.connected, cardColor(), palette.text, palette.accent);
+            if (state.setup.panel == SetupPanel::Display) drawSettings(state);
+            else if (state.setup.panel == SetupPanel::Slideshow) drawSlideshow(state);
+            else if (state.setup.panel == SetupPanel::Slides) drawSlideChoices(state);
+            break;
         case Page::About: drawAbout(state); break;
         case Page::Count: break;
     }
     if (state.menuOpen) drawMenu(state.page);
     else lcd->fillRoundRect(138, 231, 44, 3, 1, mutedColor());
 }
+
+void drawSlideshowIndicator(bool enabled, bool paused, unsigned remaining, unsigned seconds, bool fullImage, bool showBar) {
+    if (fullImage) {
+        if (enabled && showBar) {
+            char countdown[20];
+            snprintf(countdown, sizeof(countdown), "AUTO %us", remaining);
+            lcd->fillRect(4, 228, 90, 10, 0);
+            label(6, 229, paused ? "AUTO / PAUSED" : countdown, 0xffff);
+        }
+        return;
+    }
+    lcd->fillRect(0, MenuEdgeTop, ScreenWidth, 240 - MenuEdgeTop, palette.background);
+    lcd->fillRoundRect(138, 231, 44, 3, 1, mutedColor());
+    if (!enabled || !showBar) return;
+    label(12, 228, paused ? "AUTO / PAUSED" : "AUTO", paused ? mutedColor() : palette.accent);
+    if (!paused) {
+        char countdown[12];
+        snprintf(countdown, sizeof(countdown), "%us", remaining);
+        label(308 - 6 * strlen(countdown), 228, countdown, palette.accent);
+        lcd->fillRect(12, 238, 296, 2, cardColor());
+        unsigned progress = seconds - min(remaining, seconds);
+        lcd->fillRect(12, 238, 296 * progress / seconds, 2, palette.accent);
+    }
+}
+
+bool screenshotInProgress() { return screenshotRow >= 0; }
 
 void beginScreenshot() {
     if (lcd != &ili9341) {

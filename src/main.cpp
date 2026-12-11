@@ -2,6 +2,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <esp_heap_caps.h>
 #include <time.h>
 
 #include "beacons.h"
@@ -10,12 +11,17 @@
 #include "touch.h"
 #include "version.h"
 #include "weather.h"
+#include "solar_cache.h"
 
 namespace {
 constexpr uint32_t RefreshInterval = 15 * 60 * 1000;
 constexpr uint32_t RetryInterval = 60 * 1000;
 constexpr uint32_t BeaconLifetime = 2 * 60 * 60 * 1000;
 constexpr uint8_t MinimumBrightness = 32;
+constexpr uint32_t WeatherRequest = 1;
+constexpr uint32_t OnlineRequestReady = 2;
+
+enum class WifiTrialStage { None, Disconnecting, Connecting, RestoringDisconnecting, RestoringConnecting };
 
 struct Credentials {
     char ssid[33];
@@ -43,11 +49,52 @@ Preferences preferences;
 Settings settings{};
 StoredHistory savedHistory{};
 Appearance appearance{};
+SlideshowSettings slideshow{};
+CycleTimer cycle;
+bool touchActive = false;
 Page page = Page::Now;
 bool menuOpen = false;
 QueueHandle_t fetchResults;
 QueueHandle_t historyResults;
+QueueHandle_t onlineRequests;
+QueueHandle_t onlineResults;
 TaskHandle_t fetchTask;
+SetupUi setupUi;
+SolarFrame solarFrame{};
+unsigned solarBand = 0;
+bool solarPending = false;
+const char *solarStatus = nullptr;
+uint32_t nextImage[SolarBandCount]{};
+bool checkedImage[SolarBandCount]{};
+int loadedBand = -1;
+uint32_t nextMetrics = 0;
+bool checkedMetrics = false;
+unsigned solarImageRequests = 0;
+unsigned solarMetricsRequests = 0;
+unsigned solarCacheHits = 0;
+SatelliteFrame satelliteFrame{};
+bool satellitePending = false;
+bool satelliteFit = false;
+bool checkedSatellite = false;
+bool satelliteUnavailable = false;
+uint32_t nextSatellite = 0;
+unsigned satelliteRequests = 0;
+unsigned satelliteCacheHits = 0;
+const char *satelliteStatus = nullptr;
+RadarFrame radarFrame{};
+bool radarPending = false;
+bool radarZoom = false;
+bool checkedRadar = false;
+bool radarUnavailable = false;
+uint32_t nextRadar = 0;
+unsigned radarRequests = 0;
+unsigned radarCacheHits = 0;
+const char *radarStatus = nullptr;
+bool solarFull = false;
+Credentials trialWifi{};
+WifiTrialStage wifiTrial = WifiTrialStage::None;
+uint32_t trialDeadline = 0;
+const char *trialFailure = nullptr;
 Weather current{};
 WeatherNames names{};
 char serialLine[2048];
@@ -66,7 +113,17 @@ uint32_t lastBeacon = 0;
 void runWeatherFetch(void *) {
     bool historyFetched = false;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        uint32_t events = 0;
+        xTaskNotifyWait(0, UINT32_MAX, &events, portMAX_DELAY);
+        if (events & OnlineRequestReady) {
+            OnlineRequest request;
+            while (xQueueReceive(onlineRequests, &request, 0)) {
+                OnlineResult result{};
+                queryOnline(request, result);
+                xQueueSend(onlineResults, &result, portMAX_DELAY);
+            }
+        }
+        if (!(events & WeatherRequest)) continue;
         FetchResult result{};
         result.success = fetchWeather(settings.station, result.weather);
         xQueueOverwrite(fetchResults, &result);
@@ -75,6 +132,197 @@ void runWeatherFetch(void *) {
             historyFetched = fetchRecentWeather(settings.station, time(nullptr), recent);
             xQueueOverwrite(historyResults, &recent);
         }
+    }
+}
+
+bool queueOnline(const OnlineRequest &request) {
+    if (!fetchTask || !onlineRequests || !onlineResults || !xQueueSend(onlineRequests, &request, 0)) return false;
+    xTaskNotify(fetchTask, OnlineRequestReady, eSetBits);
+    return true;
+}
+
+uint32_t cacheDeadline(time_t fetched, uint32_t interval, uint32_t now) {
+    return refreshDeadline(fetched >= EarliestValidTime ? fetched : 0, time(nullptr), interval, now);
+}
+
+void serviceSolar(uint32_t now) {
+    if (page != Page::Solar) return;
+    if (loadedBand != int(solarBand)) {
+        free(solarFrame.jpeg);
+        solarFrame.jpeg = nullptr;
+        solarFrame.size = 0;
+        solarFrame.band = solarBand;
+        solarFrame.fetched = 0;
+        if (loadSolarImage(solarBand, solarFrame)) ++solarCacheHits;
+        loadedBand = solarBand;
+        solarStatus = nullptr;
+        redraw = true;
+    }
+    if (!connected || time(nullptr) < EarliestValidTime) {
+        const char *notice = connected ? "Waiting for clock" : solarFrame.jpeg ? "Offline / cached" : "Wi-Fi offline";
+        if (solarStatus != notice) redraw = true;
+        solarStatus = notice;
+        return;
+    }
+    if (!checkedImage[solarBand]) {
+        nextImage[solarBand] = cacheDeadline(solarFrame.fetched, SolarImageInterval, now);
+        checkedImage[solarBand] = true;
+    }
+    if (!checkedMetrics) {
+        nextMetrics = cacheDeadline(solarFrame.metricsFetched, SolarMetricsInterval, now);
+        checkedMetrics = true;
+    }
+    if (solarPending || wifiTrial != WifiTrialStage::None) return;
+    OnlineRequest request{};
+    request.kind = OnlineKind::Solar;
+    request.band = solarBand;
+    request.image = int32_t(now - nextImage[solarBand]) >= 0;
+    request.metrics = int32_t(now - nextMetrics) >= 0;
+    if (!request.image && !request.metrics) return;
+    if (queueOnline(request)) {
+        solarPending = true;
+        solarImageRequests += request.image;
+        solarMetricsRequests += request.metrics;
+        solarStatus = request.image ? "Updating image..." : "Updating NOAA...";
+    } else {
+        if (request.image) nextImage[solarBand] = now + 5000;
+        if (request.metrics) nextMetrics = now + 5000;
+        solarStatus = "Try again shortly";
+    }
+    redraw = true;
+}
+
+void serviceSatellite(uint32_t now) {
+    if (page != Page::Satellite) return;
+    const char *notice = nullptr;
+    if (!solarCacheAvailable()) notice = "Image cache unavailable";
+    else if (!connected) notice = satelliteFrame.size ? "Offline / cached" : "Wi-Fi offline";
+    else if (time(nullptr) < EarliestValidTime) notice = "Waiting for clock";
+    if (notice) {
+        if (satelliteStatus != notice) redraw = true;
+        satelliteStatus = notice;
+        satelliteUnavailable = true;
+        return;
+    }
+    if (satelliteUnavailable) {
+        satelliteUnavailable = false;
+        satelliteStatus = nullptr;
+        redraw = true;
+    }
+    if (!checkedSatellite) {
+        nextSatellite = cacheDeadline(satelliteFrame.fetched, SatelliteImageInterval, now);
+        checkedSatellite = true;
+    }
+    if (satellitePending || wifiTrial != WifiTrialStage::None || int32_t(now - nextSatellite) < 0) return;
+    OnlineRequest request{};
+    request.kind = OnlineKind::Satellite;
+    strcpy(request.query, settings.station);
+    request.region = satelliteFrame.region;
+    request.place.latitude = haveWeather ? current.latitude : NAN;
+    request.place.longitude = haveWeather ? current.longitude : NAN;
+    satellitePending = queueOnline(request);
+    if (satellitePending) ++satelliteRequests;
+    else nextSatellite = now + 5000;
+    satelliteStatus = satellitePending ? "Updating NOAA image..." : "Network busy; retrying";
+    redraw = true;
+}
+
+void serviceRadar(uint32_t now) {
+    if (page != Page::Radar) return;
+    const char *notice = nullptr;
+    if (!solarCacheAvailable()) notice = "Image cache unavailable";
+    else if (!connected) notice = radarFrame.size ? "Offline / cached" : "Wi-Fi offline";
+    else if (time(nullptr) < EarliestValidTime) notice = "Waiting for clock";
+    if (notice) {
+        if (radarStatus != notice) redraw = true;
+        radarStatus = notice;
+        radarUnavailable = true;
+        return;
+    }
+    if (radarUnavailable) {
+        radarUnavailable = false;
+        radarStatus = nullptr;
+        redraw = true;
+    }
+    if (!checkedRadar) {
+        nextRadar = cacheDeadline(radarFrame.fetched, RadarImageInterval, now);
+        checkedRadar = true;
+    }
+    if (radarPending || wifiTrial != WifiTrialStage::None || int32_t(now - nextRadar) < 0) return;
+    OnlineRequest request{};
+    request.kind = OnlineKind::Radar;
+    strcpy(request.query, settings.station);
+    strcpy(request.site, radarFrame.site);
+    request.place.latitude = haveWeather ? current.latitude : NAN;
+    request.place.longitude = haveWeather ? current.longitude : NAN;
+    radarPending = queueOnline(request);
+    if (radarPending) ++radarRequests;
+    else nextRadar = now + 5000;
+    radarStatus = radarPending ? "Updating NWS radar..." : "Network busy; retrying";
+    redraw = true;
+}
+
+void receiveOnline(uint32_t now) {
+    OnlineResult result;
+    while (onlineResults && xQueueReceive(onlineResults, &result, 0)) {
+        if (result.kind == OnlineKind::Radar) {
+            radarPending = false;
+            radarStatus = result.error;
+            nextRadar = now + (result.error ? SolarRetryInterval : RadarImageInterval);
+            if (!result.error) radarFrame = result.radar;
+            // Keep the resolved site even when the image failed so retries skip the points lookup.
+            else if (result.radar.site[0]) strcpy(radarFrame.site, result.radar.site);
+            redraw = true;
+            continue;
+        }
+        if (result.kind == OnlineKind::Satellite) {
+            satellitePending = false;
+            satelliteStatus = result.error;
+            nextSatellite = now + (result.error ? SolarRetryInterval : SatelliteImageInterval);
+            if (!result.error) satelliteFrame = result.satellite;
+            redraw = true;
+            continue;
+        }
+        if (result.kind != OnlineKind::Solar) {
+            setupUi.receive(result);
+            redraw = true;
+            continue;
+        }
+        solarPending = false;
+        bool cacheSaved = true;
+        if (result.imageRequested) {
+            nextImage[result.solar.band] = now + (result.solar.jpeg ? SolarImageInterval : SolarRetryInterval);
+            if (result.solar.jpeg) cacheSaved = saveSolarImage(result.solar);
+        }
+        if (result.solar.jpeg) {
+            if (result.solar.band == solarBand && loadedBand == int(solarBand)) {
+                free(solarFrame.jpeg);
+                solarFrame.jpeg = result.solar.jpeg;
+                solarFrame.size = result.solar.size;
+                solarFrame.band = result.solar.band;
+                solarFrame.fetched = result.solar.fetched;
+            } else {
+                free(result.solar.jpeg);
+            }
+        }
+        if (result.solar.kpTime) {
+            solarFrame.kp = result.solar.kp;
+            solarFrame.kpTime = result.solar.kpTime;
+        }
+        if (result.solar.flareTime) {
+            solarFrame.flareTime = result.solar.flareTime;
+            strcpy(solarFrame.flare, result.solar.flare);
+        }
+        if (result.metricsRequested) {
+            nextMetrics = now + (result.solar.metricsFetched ? SolarMetricsInterval : SolarRetryInterval);
+            if (result.solar.metricsFetched) {
+                solarFrame.metricsFetched = result.solar.metricsFetched;
+                cacheSaved = saveSolarMetrics(solarFrame) && cacheSaved;
+            }
+        }
+        solarStatus = !cacheSaved ? "Cache write failed" :
+                      result.imageRequested && result.solar.band != solarBand ? nullptr : result.error;
+        redraw = true;
     }
 }
 
@@ -114,6 +362,103 @@ bool readWifiCredentials(JsonObjectConst request, Credentials &wifi) {
     memcpy(wifi.ssid, ssid.c_str(), ssid.size());
     memcpy(wifi.password, password.c_str(), password.size());
     return true;
+}
+
+bool storeSettings(const Settings &update) {
+    return preferences.putBytes("settings", &update, sizeof(update)) == sizeof(update);
+}
+
+void beginWifi(const Credentials &wifi) {
+    if (!wifi.ssid[0]) {
+        esp_wifi_set_channel(6, WIFI_SECOND_CHAN_NONE);
+        return;
+    }
+    WiFi.setMinSecurity(wifi.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN);
+    WiFi.begin(wifi.ssid, wifi.password);
+}
+
+void startWifiTrial() {
+    if (setupUi.scanning) {
+        setupUi.notice = "Wait for the Wi-Fi scan to finish.";
+        return;
+    }
+    size_t length = strlen(setupUi.input);
+    if (length == 64 && strspn(setupUi.input, "0123456789abcdefABCDEF") != 64) {
+        setupUi.notice = "Use up to 63 chars or a 64-digit hex key.";
+        return;
+    }
+    strcpy(trialWifi.ssid, setupUi.network);
+    strcpy(trialWifi.password, setupUi.input);
+    memset(setupUi.input, 0, sizeof(setupUi.input));
+    setupUi.passwordVisible = false;
+    setupUi.busy = true;
+    setupUi.notice = "Testing connection...";
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false, false);
+    wifiTrial = WifiTrialStage::Disconnecting;
+    trialDeadline = millis() + 3500;
+}
+
+void restoreWifi(uint32_t now, const char *failure) {
+    trialFailure = failure;
+    Serial.println(failure);
+    memset(&trialWifi, 0, sizeof(trialWifi));
+    setupUi.notice = "Restoring saved connection...";
+    WiFi.disconnect(false, false);
+    wifiTrial = WifiTrialStage::RestoringDisconnecting;
+    trialDeadline = now + 3500;
+    redraw = true;
+}
+
+void finishWifiTrial(const char *notice) {
+    wifiTrial = WifiTrialStage::None;
+    setupUi.busy = false;
+    setupUi.notice = notice;
+    WiFi.setAutoReconnect(true);
+    redraw = true;
+}
+
+void serviceWifiTrial(uint32_t now) {
+    if (wifiTrial == WifiTrialStage::None) return;
+    const bool restoring = wifiTrial == WifiTrialStage::RestoringDisconnecting ||
+                           wifiTrial == WifiTrialStage::RestoringConnecting;
+    if ((wifiTrial == WifiTrialStage::Disconnecting || wifiTrial == WifiTrialStage::RestoringDisconnecting) &&
+        WiFi.status() != WL_CONNECTED) {
+        if (restoring && !settings.wifi.ssid[0]) {
+            finishWifiTrial(trialFailure);
+            return;
+        }
+        beginWifi(restoring ? settings.wifi : trialWifi);
+        wifiTrial = restoring ? WifiTrialStage::RestoringConnecting : WifiTrialStage::Connecting;
+        trialDeadline = now + 20000;
+        return;
+    }
+    if (wifiTrial == WifiTrialStage::RestoringConnecting && WiFi.status() == WL_CONNECTED &&
+        WiFi.SSID() == settings.wifi.ssid) {
+        Serial.println("Saved Wi-Fi restored");
+        finishWifiTrial(trialFailure);
+        return;
+    }
+    if (wifiTrial == WifiTrialStage::Connecting && WiFi.status() == WL_CONNECTED && WiFi.SSID() == trialWifi.ssid) {
+        Settings update = settings;
+        update.wifi = trialWifi;
+        if (storeSettings(update)) {
+            Serial.println("WIFI SAVED");
+            Serial.flush();
+            ESP.restart();
+        }
+        restoreWifi(now, "Connected, but settings could not save.");
+    } else if (int32_t(now - trialDeadline) < 0) {
+        return;
+    } else {
+        if (restoring) {
+            Serial.println("Saved Wi-Fi could not reconnect");
+            finishWifiTrial("Saved Wi-Fi offline. Retry in Settings.");
+            if (settings.wifi.ssid[0] && !WiFi.reconnect()) Serial.println("Wi-Fi reconnect could not start");
+        } else {
+            restoreWifi(now, "Could not connect. Check name/password.");
+        }
+    }
 }
 
 bool normalizeStation(const char *code, size_t length, char *out) {
@@ -170,6 +515,16 @@ void loadSettings() {
         appearance.brightness = max(MinimumBrightness, appearance.brightness);
     }
     setDisplayBrightness(appearance.brightness);
+    setClock24Hour(preferences.getUChar("clock24", 0) == 1);
+    setupUi.clock24 = clock24Hour();
+    size_t slideshowSize = preferences.getBytesLength("slideshow");
+    if (slideshowSize) {
+        uint8_t stored[sizeof(slideshow)];
+        if (slideshowSize > sizeof(stored) || preferences.getBytes("slideshow", stored, slideshowSize) != slideshowSize ||
+            !decodeSlideshow(stored, slideshowSize, slideshow)) {
+            Serial.println("Stored slideshow settings are invalid; using defaults");
+        }
+    }
 }
 
 bool readTimezone(JsonObjectConst request, Settings &update) {
@@ -205,7 +560,7 @@ void saveSettings(JsonObjectConst request, const char *command) {
         Serial.println("FIELD ERROR: invalid time zone");
         return;
     }
-    if (preferences.putBytes("settings", &update, sizeof(update)) != sizeof(update)) {
+    if (!storeSettings(update)) {
         Serial.println("FIELD ERROR: could not save board settings");
         return;
     }
@@ -217,7 +572,17 @@ void saveSettings(JsonObjectConst request, const char *command) {
 bool saveAppearance(const Appearance &update) {
     if (preferences.putBytes("appearance", &update, sizeof(update)) != sizeof(update)) return false;
     appearance = update;
+    setupUi.notice = nullptr;
     setDisplayBrightness(appearance.brightness);
+    redraw = true;
+    return true;
+}
+
+bool saveClockFormat(bool hours24) {
+    if (hours24 != clock24Hour() && preferences.putUChar("clock24", hours24) != 1) return false;
+    setClock24Hour(hours24);
+    setupUi.clock24 = hours24;
+    setupUi.notice = nullptr;
     redraw = true;
     return true;
 }
@@ -236,14 +601,51 @@ bool readColor(JsonVariantConst color, uint16_t &target) {
 }
 
 const char *pageName(Page selected) {
-    constexpr const char *names[] = {"now", "history", "moon", "settings", "about"};
+    constexpr const char *names[] = {"now", "history", "moon", "solar", "satellite", "radar", "settings", "about"};
+    static_assert(sizeof(names) / sizeof(names[0]) == PageCount, "page names");
     return names[static_cast<int>(selected)];
 }
 
+void noteInteraction() {
+    cycle.interact(millis());
+}
+
 void showPage(Page selected) {
+    if (page == Page::Settings || selected == Page::Settings) setupUi.open(SetupPanel::Home);
+    // Full-screen sun survives the slideshow stepping through filters, but not leaving Solar.
+    if (selected != page) solarFull = false;
     page = selected;
     menuOpen = false;
     redraw = true;
+    cycle.reset(millis(), slideshow.seconds);
+}
+
+bool saveSlideshow(const SlideshowSettings &update) {
+    if (!validSlideshow(update)) return false;
+    if (update.seconds == slideshow.seconds && update.enabled == slideshow.enabled &&
+        update.screens == slideshow.screens && update.bar == slideshow.bar) return true;
+    if (preferences.putBytes("slideshow", &update, sizeof(update)) != sizeof(update)) {
+        Serial.println("Could not save slideshow settings");
+        return false;
+    }
+    slideshow = update;
+    cycle.reset(millis(), slideshow.seconds);
+    setupUi.notice = nullptr;
+    redraw = true;
+    return true;
+}
+
+void serviceSlideshow(uint32_t now) {
+    bool blocked = menuOpen || touchActive || screenshotInProgress() ||
+                      wifiTrial != WifiTrialStage::None ||
+                      (page == Page::Settings && setupUi.panel != SetupPanel::Home);
+    bool waiting = (page == Page::Solar && !solarFrame.jpeg && solarPending) ||
+                   (page == Page::Satellite && !satelliteFrame.size && satellitePending) ||
+                   (page == Page::Radar && !radarFrame.size && radarPending);
+    if (!cycle.ready(now, slideshow, blocked, waiting)) return;
+    unsigned index = nextSlide(slideshow.screens, slideIndex(page, solarBand));
+    solarBand = SlideViews[index].band;
+    showPage(SlideViews[index].page);
 }
 
 void setMenuOpen(bool value) {
@@ -251,7 +653,61 @@ void setMenuOpen(bool value) {
     redraw = true;
 }
 
+void handleSetupAction(SetupAction action) {
+    if (action == SetupAction::None) return;
+    if (action == SetupAction::ToggleSlide) {
+        SlideshowSettings update = slideshow;
+        if (!toggleSlide(update.screens, setupUi.selectedSlide)) setupUi.notice = "Keep at least one screen selected.";
+        else if (!saveSlideshow(update)) setupUi.notice = "Could not save slideshow settings.";
+        return;
+    }
+    if (action == SetupAction::ClockFormat) {
+        if (!saveClockFormat(setupUi.selectedClock24)) setupUi.notice = "Could not save clock format.";
+        return;
+    }
+    if (action == SetupAction::Connect) {
+        if (wifiTrial == WifiTrialStage::None) startWifiTrial();
+        return;
+    }
+    if (action == SetupAction::Timezone || action == SetupAction::Station) {
+        Settings update = settings;
+        if (action == SetupAction::Timezone) {
+            strcpy(update.timezone, setupUi.zone().zone);
+            strcpy(update.timezoneRule, setupUi.zone().rule);
+        } else if (!normalizeStation(setupUi.input, strlen(setupUi.input), update.station)) {
+            setupUi.notice = "Use a NOAA station code like KMYF.";
+            return;
+        }
+        if (!storeSettings(update)) {
+            setupUi.notice = "Could not save settings.";
+            return;
+        }
+        Serial.println(action == SetupAction::Timezone ? "TIMEZONE SAVED" : "STATION SAVED");
+        Serial.flush();
+        ESP.restart();
+        return;
+    }
+
+    if (!connected || time(nullptr) < EarliestValidTime) {
+        setupUi.notice = "Lookup needs Wi-Fi and a synced clock.";
+        return;
+    }
+    OnlineRequest request{};
+    request.kind = action == SetupAction::FindPlaces ? OnlineKind::Places : OnlineKind::Stations;
+    request.generation = setupUi.generation;
+    strcpy(request.query, setupUi.input);
+    request.place = setupUi.place;
+    setupUi.busy = queueOnline(request);
+    setupUi.notice = setupUi.busy ? "Searching..." : "Network busy. Try again.";
+}
+
 void handleTap(const TouchPoint &tap) {
+    if (wifiTrial != WifiTrialStage::None) return;
+    noteInteraction();
+    if (!menuOpen && page == Page::Settings) {
+        setupUi.pressKey(tap.x, tap.y);
+        setupUi.releaseKey();
+    }
     if (menuOpen) {
         Page selected;
         if (pageAtMenuPosition(tap.x, tap.y, selected)) {
@@ -261,17 +717,96 @@ void handleTap(const TouchPoint &tap) {
         }
         return;
     }
+    if (page == Page::Solar && solarFull) {
+        solarFull = false;
+        redraw = true;
+        return;
+    }
     if (tap.y >= MenuEdgeTop) {
         setMenuOpen(true);
         return;
     }
+    if (page == Page::Satellite) {
+        satelliteFit = !satelliteFit;
+        redraw = true;
+        return;
+    }
+    if (page == Page::Radar) {
+        radarZoom = !radarZoom;
+        redraw = true;
+        return;
+    }
+    if (page == Page::Solar && tap.x >= SolarImageLeft && tap.x < SolarImageLeft + SolarImageSide &&
+        tap.y >= SolarImageTop && tap.y < SolarImageTop + SolarImageSide) {
+        solarFull = true;
+        redraw = true;
+        return;
+    }
+    if (page == Page::Solar && tap.x >= 12 && tap.x < 308 && tap.y >= SolarFiltersTop && tap.y < SolarFiltersTop + 22) {
+        const int band = (tap.x - 12) / 76;
+        if ((tap.x - 12) % 76 < 68) {
+            solarBand = band;
+            cycle.reset(millis(), slideshow.seconds);
+            redraw = true;
+        }
+        return;
+    }
     if (page != Page::Settings || tap.x < 12 || tap.x > 307) return;
-    if (tap.y >= ThemesTop && tap.y < ThemesTop + 32) {
-        saveAppearance(theme((tap.x - 12) / 76, appearance.brightness));
+    if (setupUi.panel == SetupPanel::Slideshow && tap.y >= 63) {
+        SlideshowSettings update = slideshow;
+        if (tap.y >= SlideshowToggleTop && tap.y < SlideshowToggleTop + 36) {
+            update.enabled = !update.enabled;
+        } else if (tap.y >= SlideshowIntervalTop && tap.y < SlideshowIntervalTop + 34) {
+            if (tap.x < 80) update.seconds = max(int(MinimumSlideSeconds), int(update.seconds) - 5);
+            else if (tap.x >= 240) update.seconds = min(int(MaximumSlideSeconds), int(update.seconds) + 5);
+            else return;
+        } else if (tap.y >= SlideshowScreensTop && tap.y < SlideshowScreensTop + 26) {
+            if (tap.x >= SlideshowBarLeft) {
+                update.bar = !update.bar;
+            } else {
+                setupUi.open(SetupPanel::Slides);
+                setupUi.count = SlideCount;
+                redraw = true;
+                return;
+            }
+        } else if (tap.y >= SlideshowStartTop && tap.y < SlideshowStartTop + 34) {
+            update.enabled = 1;
+            if (saveSlideshow(update)) {
+                cycle.interacting = false;
+                for (unsigned i = 0; i < SlideCount; ++i) {
+                    if (!(slideshow.screens & (1U << i))) continue;
+                    solarBand = SlideViews[i].band;
+                    showPage(SlideViews[i].page);
+                    break;
+                }
+            } else setupUi.notice = "Could not save slideshow settings.";
+            redraw = true;
+            return;
+        } else return;
+        if (!saveSlideshow(update)) setupUi.notice = "Could not save slideshow settings.";
+        redraw = true;
+        return;
+    }
+    if (setupUi.panel != SetupPanel::Display || tap.y < 63) {
+        handleSetupAction(setupUi.tap(tap.x, tap.y));
+        redraw = true;
+        return;
+    }
+    if (tap.y >= SlideshowLinkTop && tap.y < 225) {
+        setupUi.open(SetupPanel::Slideshow);
+        redraw = true;
+    } else if (tap.y >= ThemesTop && tap.y < ThemesTop + 32) {
+        if (!saveAppearance(theme((tap.x - 12) / 76, appearance.brightness))) {
+            setupUi.notice = "Could not save display settings.";
+            redraw = true;
+        }
     } else if (tap.y >= BrightnessTop && tap.y < BrightnessTop + 28) {
         Appearance update = appearance;
         update.brightness = constrain(int(appearance.brightness) + (tap.x < 160 ? -32 : 32), MinimumBrightness, 255);
-        saveAppearance(update);
+        if (!saveAppearance(update)) {
+            setupUi.notice = "Could not save display settings.";
+            redraw = true;
+        }
     } else if (tap.y >= RefreshTop && tap.y < RefreshTop + 26 && connected && !fetching) {
         nextFetch = millis();
         showPage(Page::Now);
@@ -285,16 +820,22 @@ void handleTouch() {
     TouchPoint point;
     const TouchEvent event = readTouch(point);
     if (event == TouchEvent::None) return;
+    touchActive = event != TouchEvent::Released;
+    noteInteraction();
+    if (wifiTrial != WifiTrialStage::None) return;
     if (event == TouchEvent::Pressed) {
         start = point;
         openedWhileDragging = false;
         travel = 0;
+        if (!menuOpen && page == Page::Settings && setupUi.pressKey(point.x, point.y)) redraw = true;
         return;
     }
 
     const int dx = point.x - start.x;
     const int dy = point.y - start.y;
     travel = max(travel, max(abs(dx), abs(dy)));
+    if (event == TouchEvent::Released) setupUi.releaseKey();
+    else if (!menuOpen && page == Page::Settings && setupUi.pressKey(point.x, point.y)) redraw = true;
     if (openedWhileDragging) return;
     if (!menuOpen && start.y >= MenuEdgeTop - 18 && -dy >= 38 && -dy > abs(dx) + 8) {
         setMenuOpen(true);
@@ -322,19 +863,80 @@ void handleSerialLine() {
     const char *command = request["command"] | "";
     if (strcmp(command, "status") == 0) {
         char observed[36] = "none";
+        const uint32_t now = millis();
+        const unsigned remaining = int32_t(cycle.deadline - now) > 0 ? (cycle.deadline - now + 999) / 1000 : 0;
         if (haveWeather) formatLocalTime(observed, sizeof(observed), current.sample.observed, "%m/%d/%YT%H:%M:%S%z");
-        Serial.printf("STATUS wifi=%s observation=%s source=%s beacon_rounds=%lu radio=%s station=%s timezone=%s "
-                      "page=%s history=%u background=%06lX text=%06lX accent=%06lX version=%s menu=%s\n",
+        char response[1536];
+        int length = snprintf(response, sizeof(response), "STATUS wifi=%s observation=%s source=%s beacon_rounds=%lu radio=%s station=%s timezone=%s "
+                      "page=%s history=%u background=%06lX text=%06lX accent=%06lX version=%s menu=%s "
+                      "setup=%d setup_count=%u setup_busy=%d scan=%d wifi_trial=%d "
+                      "solar_band=%u solar_bytes=%u kp=%.2f flare=%s brightness=%u "
+                      "slideshow=%u slide_seconds=%u slide_paused=%u slide_remaining=%lu "
+                      "image_requests=%u metrics_requests=%u cache_hits=%u cache_ready=%u cache_bytes=%u "
+                      "heap=%u min_heap=%u largest_heap=%u uptime_ms=%lu solar_pending=%u slide_screens=%u "
+                      "satellite_bytes=%u satellite_region=%d satellite_pending=%u satellite_requests=%u "
+                      "satellite_cache_hits=%u satellite_fit=%u scan_channel=%u scan_networks=%u "
+                      "radar_bytes=%u radar_site=%s radar_pending=%u radar_requests=%u radar_cache_hits=%u "
+                      "radar_zoom=%u solar_full=%u slide_bar=%u clock_hours=%u",
                       connected ? "connected" : settings.wifi.ssid[0] ? "connecting" : "unconfigured",
                       observed, preview ? "usb" : haveWeather ? "nws" : "none",
                       weatherBeaconRounds(), WiFi.getMode() == WIFI_STA ? "station-only" : "unexpected-mode",
                       settings.station, settings.timezone, pageName(page), savedHistory.history.count(time(nullptr)),
                       static_cast<unsigned long>(rgb888(appearance.background)), static_cast<unsigned long>(rgb888(appearance.text)),
-                      static_cast<unsigned long>(rgb888(appearance.accent)), FirmwareVersion, menuOpen ? "shown" : "hidden");
+                      static_cast<unsigned long>(rgb888(appearance.accent)), FirmwareVersion, menuOpen ? "shown" : "hidden",
+                      static_cast<int>(setupUi.panel), setupUi.count, setupUi.busy, setupUi.scanning, static_cast<int>(wifiTrial),
+                      solarFrame.band, static_cast<unsigned>(solarFrame.size), solarFrame.kp,
+                      solarFrame.flare[0] ? solarFrame.flare : "none", appearance.brightness,
+                      slideshow.enabled, slideshow.seconds, cycle.paused,
+                      static_cast<unsigned long>(remaining),
+                      solarImageRequests, solarMetricsRequests, solarCacheHits, solarCacheAvailable(), unsigned(solarCacheBytes()),
+                      ESP.getFreeHeap(), ESP.getMinFreeHeap(), unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
+                      static_cast<unsigned long>(millis()), solarPending, slideshow.screens,
+                      unsigned(satelliteFrame.size), satelliteFrame.region, satellitePending,
+                      satelliteRequests, satelliteCacheHits, satelliteFit, setupUi.scanChannel, setupUi.networkCount,
+                      unsigned(radarFrame.size), radarFrame.site[0] ? radarFrame.site : "none", radarPending,
+                      radarRequests, radarCacheHits, radarZoom, solarFull, slideshow.bar, clock24Hour() ? 24U : 12U);
+        if (length < 0 || size_t(length) >= sizeof(response)) {
+            Serial.println("FIELD ERROR: status response overflow");
+            return;
+        }
+        uint32_t checksum = 2166136261U;
+        for (int i = 0; i < length; ++i) checksum = (checksum ^ uint8_t(response[i])) * 16777619U;
+        Serial.printf("%s crc=%08lX\n", response, static_cast<unsigned long>(checksum));
     } else if (strcmp(command, "screenshot") == 0) {
         beginScreenshot();
     } else if (strcmp(command, "wifi") == 0 || strcmp(command, "station") == 0 || strcmp(command, "timezone") == 0) {
         saveSettings(request.as<JsonObjectConst>(), command);
+    } else if (strcmp(command, "slideshow") == 0) {
+        if ((!request["enabled"].isNull() && !request["enabled"].is<bool>()) ||
+            (!request["bar"].isNull() && !request["bar"].is<bool>()) ||
+            (!request["seconds"].isNull() && !request["seconds"].is<unsigned>()) ||
+            (!request["screens"].isNull() && (!request["screens"].is<unsigned>() || request["screens"].as<unsigned>() > AllSlides))) {
+            Serial.println("FIELD ERROR: slideshow needs enabled=true/false and seconds=5..300");
+            return;
+        }
+        SlideshowSettings update = slideshow;
+        update.enabled = request["enabled"] | bool(slideshow.enabled);
+        update.bar = request["bar"] | bool(slideshow.bar);
+        update.seconds = request["seconds"] | unsigned(slideshow.seconds);
+        update.screens = request["screens"] | unsigned(slideshow.screens);
+        if (!request["seconds"].isNull() && request["seconds"].as<unsigned>() > MaximumSlideSeconds) {
+            Serial.println("FIELD ERROR: slideshow seconds must be 5..300");
+        } else if (saveSlideshow(update)) {
+            noteInteraction();
+            Serial.println("SLIDESHOW SAVED");
+        } else {
+            Serial.println("FIELD ERROR: invalid slideshow interval or settings could not save");
+        }
+    } else if (strcmp(command, "clock") == 0) {
+        JsonVariantConst hours = request["hours"];
+        if (!hours.is<unsigned>() || (hours.as<unsigned>() != 12 && hours.as<unsigned>() != 24)) {
+            Serial.println("FIELD ERROR: clock needs hours=12 or 24");
+        } else if (saveClockFormat(hours.as<unsigned>() == 24)) {
+            Serial.println("CLOCK SAVED");
+        } else {
+            Serial.println("FIELD ERROR: could not save clock format");
+        }
     } else if (strcmp(command, "colors") == 0) {
         Appearance update = appearance;
         if (readColor(request["background"], update.background) && readColor(request["text"], update.text) &&
@@ -344,6 +946,11 @@ void handleSerialLine() {
             Serial.println("FIELD ERROR: invalid colors or could not save appearance");
         }
     } else if (strcmp(command, "page") == 0) {
+        if (wifiTrial != WifiTrialStage::None) {
+            Serial.println("FIELD ERROR: wait for the Wi-Fi connection test to finish");
+            return;
+        }
+        noteInteraction();
         const char *requested = request["page"] | "";
         if (strcmp(requested, "menu") == 0) {
             setMenuOpen(true);
@@ -359,6 +966,14 @@ void handleSerialLine() {
             }
         }
         Serial.println("FIELD ERROR: unknown page");
+    } else if (strcmp(command, "tap") == 0 && request["x"].is<int>() && request["y"].is<int>()) {
+        const TouchPoint tap{request["x"].as<int>(), request["y"].as<int>()};
+        if (tap.x >= 0 && tap.x < 320 && tap.y >= 0 && tap.y < 240) {
+            Serial.println("TAP");
+            handleTap(tap);
+        } else {
+            Serial.println("FIELD ERROR: tap is outside the screen");
+        }
     } else if (strcmp(command, "preview") == 0) {
         Weather weather{};
         const char *station = request["station"] | DefaultStation;
@@ -396,7 +1011,7 @@ void readSerial() {
 
 const char *displayStatus(bool advertising) {
     if (preview) return advertising ? "USB preview   |   5 weather SSIDs" : "USB preview expired";
-    if (!settings.wifi.ssid[0]) return "Set up Wi-Fi over USB";
+    if (!settings.wifi.ssid[0]) return "Settings > Wi-Fi to connect";
     if (!connected) return haveWeather ? "Wi-Fi offline   |   Last reading" : "Joining Wi-Fi";
     if (fetchFailed) return haveWeather ? "Retrying NOAA   |   Last reading" : "NOAA unavailable   |   Retrying";
     if (haveWeather) return advertising ? "5 weather SSIDs   |   NOAA" : "Last reading   |   SSIDs paused";
@@ -410,22 +1025,25 @@ void setup() {
     beginDisplay();
     loadSettings();
     beginTouch();
+    setupUi.open(SetupPanel::Home);
+    beginSolarCache();
+    loadSolarMetrics(solarFrame);
+    if (loadSatelliteFrame(settings.station, satelliteFrame)) ++satelliteCacheHits;
+    if (loadRadarFrame(settings.station, radarFrame)) ++radarCacheHits;
+    cycle.reset(millis(), slideshow.seconds);
 
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
     WiFi.setAutoReconnect(true);
     beginWeatherBeacons();
-    if (settings.wifi.ssid[0]) {
-        WiFi.setMinSecurity(settings.wifi.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN);
-        WiFi.begin(settings.wifi.ssid, settings.wifi.password);
-    } else {
-        esp_wifi_set_channel(6, WIFI_SECOND_CHAN_NONE);
-    }
+    beginWifi(settings.wifi);
     fetchResults = xQueueCreate(1, sizeof(FetchResult));
     historyResults = xQueueCreate(1, sizeof(WeatherHistory));
+    onlineRequests = xQueueCreate(2, sizeof(OnlineRequest));
+    onlineResults = xQueueCreate(2, sizeof(OnlineResult));
     if (fetchResults) {
-        xTaskCreate(runWeatherFetch, "weatherFetch", 12288, nullptr, 1, &fetchTask);
+        xTaskCreate(runWeatherFetch, "weatherFetch", 14336, nullptr, 1, &fetchTask);
     }
     Serial.println("WiFiWeather ready");
 }
@@ -434,6 +1052,9 @@ void loop() {
     readSerial();
     handleTouch();
     uint32_t now = millis();
+    serviceWifiTrial(now);
+    if (setupUi.pollKey()) redraw = true;
+    if (setupUi.pollScan()) redraw = true;
     bool online = WiFi.status() == WL_CONNECTED;
     if (online != connected) {
         connected = online;
@@ -444,6 +1065,11 @@ void loop() {
             nextFetch = now;
         }
     }
+    receiveOnline(now);
+    serviceSlideshow(now);
+    serviceSolar(now);
+    serviceSatellite(now);
+    serviceRadar(now);
 
     FetchResult result;
     if (fetchResults && xQueueReceive(fetchResults, &result, 0)) {
@@ -467,13 +1093,15 @@ void loop() {
             redraw = true;
         }
     }
-    if (fetchTask && connected && !fetching && time(nullptr) >= EarliestValidTime && int32_t(now - nextFetch) >= 0) {
+    if (fetchTask && connected && wifiTrial == WifiTrialStage::None && !fetching &&
+        time(nullptr) >= EarliestValidTime && int32_t(now - nextFetch) >= 0) {
         fetching = true;
         redraw = true;
-        xTaskNotifyGive(fetchTask);
+        xTaskNotify(fetchTask, WeatherRequest, eSetBits);
     }
 
-    bool advertising = haveWeather && now - lastReading < BeaconLifetime;
+    bool advertising = haveWeather && now - lastReading < BeaconLifetime && !setupUi.scanning &&
+                       wifiTrial == WifiTrialStage::None;
     if (advertising && now - lastBeacon >= WeatherBeaconSpacingMs) {
         sendNextWeatherBeacon(names);
         lastBeacon = now;
@@ -485,15 +1113,31 @@ void loop() {
     const time_t displayTime = wallTime < EarliestValidTime && haveWeather ? current.sample.observed : wallTime;
     const time_t minute = displayTime / 60;
     if (!streamScreenshot()) {
+        bool painted = false;
         if (redraw || status != previousStatus) {
             drawDisplay({settings.station, settings.timezone, haveWeather ? &current : nullptr, savedHistory.history,
-                         appearance, status, displayTime, page, menuOpen});
+                         appearance, setupUi, solarFrame, solarStatus, solarBand, connected, status, displayTime, page,
+                         menuOpen, slideshow, satelliteFrame, satelliteStatus, satelliteFit,
+                         radarFrame, radarStatus, radarZoom, solarFull});
+            painted = true;
             previousStatus = status;
             redraw = false;
             previousMinute = minute;
         } else if (minute != previousMinute) {
-            drawClock(displayTime);
+            if (!fullImagePage(page, solarFull)) drawClock(displayTime);
             previousMinute = minute;
+        }
+        static unsigned previousRemaining = UINT_MAX;
+        static bool previousEnabled = false, previousPaused = false;
+        unsigned remaining = int32_t(cycle.deadline - now) > 0 ? (cycle.deadline - now + 999) / 1000 : 0;
+        // A hidden timer has nothing to tick, so only state changes repaint the bottom strip.
+        if (!menuOpen && (painted || (slideshow.bar && remaining != previousRemaining) ||
+                          previousEnabled != bool(slideshow.enabled) || previousPaused != cycle.paused)) {
+            drawSlideshowIndicator(slideshow.enabled, cycle.paused, remaining, slideshow.seconds,
+                                   fullImagePage(page, solarFull), slideshow.bar);
+            previousRemaining = remaining;
+            previousEnabled = slideshow.enabled;
+            previousPaused = cycle.paused;
         }
     }
     delay(5);

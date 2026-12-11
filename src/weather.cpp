@@ -117,8 +117,12 @@ bool fetchWeather(const char *station, Weather &weather) {
     fields["textDescription"] = true;
     filterObservation(fields, {"temperature", "dewpoint", "relativeHumidity", "windSpeed", "windDirection", "visibility"});
     JsonDocument observation;
+    filter["geometry"]["coordinates"] = true;
     const String url = String("https://api.weather.gov/stations/") + station + "/observations/latest";
-    return fetchJson(url, filter, observation) && parseObservation(observation["properties"].as<JsonObjectConst>(), weather);
+    if (!fetchJson(url, filter, observation) || !parseObservation(observation["properties"].as<JsonObjectConst>(), weather)) return false;
+    weather.longitude = observation["geometry"]["coordinates"][0] | NAN;
+    weather.latitude = observation["geometry"]["coordinates"][1] | NAN;
+    return true;
 }
 
 bool fetchRecentWeather(const char *station, time_t now, WeatherHistory &recent) {

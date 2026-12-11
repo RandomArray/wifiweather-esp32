@@ -6,6 +6,8 @@
 #include <stdint.h>
 
 namespace {
+bool use24Hour = false;
+
 bool isLeapYear(int year) {
     return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
 }
@@ -55,9 +57,38 @@ time_t observationTime(const char *timestamp) {
     return static_cast<time_t>(int64_t(days) * 86400 + hour * 3600 + minute * 60 + second - offset);
 }
 
+void setClock24Hour(bool enabled) { use24Hour = enabled; }
+bool clock24Hour() { return use24Hour; }
+
+bool clockFormat(const char *format, bool hours24, char *out, size_t size) {
+    size_t used = 0;
+    for (const char *at = format; *at; ++at) {
+        if (hours24 && at[0] == '%' && at[1] == 'p') {
+            if (used && out[used - 1] == ' ') --used;
+            ++at;
+            continue;
+        }
+        bool escape = *at == '%' && at[1];
+        if (used + (escape ? 2 : 1) > size) return false;
+        out[used++] = *at;
+        if (escape) {
+            ++at;
+            out[used++] = hours24 && *at == 'I' ? 'H' : *at;
+        }
+    }
+    if (used >= size) return false;
+    out[used] = '\0';
+    return true;
+}
+
 void formatLocalTime(char *out, size_t size, time_t timestamp, const char *format) {
+    char adjusted[64];
+    if (!clockFormat(format, use24Hour, adjusted, sizeof(adjusted))) {
+        snprintf(out, size, "--");
+        return;
+    }
     tm local{};
-    if (!localtime_r(&timestamp, &local) || !strftime(out, size, format, &local)) {
+    if (!localtime_r(&timestamp, &local) || !strftime(out, size, adjusted, &local)) {
         snprintf(out, size, "--");
     }
 }

@@ -16,6 +16,8 @@ struct Weather {
     char windSpeed[12];
     char windDirection[12];
     char visibility[16];
+    float latitude = NAN;
+    float longitude = NAN;
 };
 
 struct WeatherNames {
