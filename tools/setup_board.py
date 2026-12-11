@@ -9,6 +9,16 @@ from urllib.request import Request, urlopen
 import serial
 
 
+def open_board(device):
+    port = serial.Serial(baudrate=115200, timeout=0.25)
+    port.port = device
+    port.dtr = False
+    port.rts = False
+    port.open()
+    time.sleep(0.3)
+    return port
+
+
 def send(port, data):
     port.write((json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8"))
     port.flush()
@@ -22,7 +32,7 @@ def wait_for(port, prefix, timeout=5):
             raise SystemExit(line.removeprefix("FIELD ERROR: "))
         if line.startswith(prefix):
             print(line)
-            return
+            return line
     raise SystemExit("WiFiWeather did not reply. Check the COM port and close other serial monitors.")
 
 
@@ -62,12 +72,7 @@ def main():
     else:
         command, reply = {"command": "status"}, "STATUS "
 
-    with serial.Serial(baudrate=115200, timeout=0.25) as port:
-        port.port = args.port
-        port.dtr = False
-        port.rts = False
-        port.open()
-        time.sleep(0.3)
+    with open_board(args.port) as port:
         send(port, {"command": "status"})
         wait_for(port, "STATUS ")
         if args.action != "status":

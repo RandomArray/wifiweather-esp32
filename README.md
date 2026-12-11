@@ -27,6 +27,16 @@ Check that the two SHA-256 hashes match before uploading. Keep the original flas
 
 Enter a 2.4 GHz Wi-Fi network and its password at the local prompt. The board saves those settings in flash and reconnects after a restart. Use the same command to change networks. Run `tools/setup_board.py COM7 preview` with the same Python interpreter to send a NOAA observation from the PC to an unconfigured board for a temporary LCD and SSID check. Resetting the board clears the preview.
 
+## Take an LCD screenshot
+
+On the ILI9341 version of the board, the capture tool reads the current pixels directly from the LCD over USB and saves a 320×240 PNG. Close any serial monitor before running it. A capture takes about 20 seconds.
+
+```powershell
+.\.venv\Scripts\python tools/screenshot.py COM7 --output captures/weather.png
+```
+
+Choose a new filename for each capture. The `captures` folder is ignored by Git.
+
 ## Restore the original flash
 
 Use the matching backup from the same board. This writes the entire image back from address zero, including the original settings.

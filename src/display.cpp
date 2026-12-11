@@ -4,6 +4,7 @@
 #include <Adafruit_ST7789.h>
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <SPI.h>
+#include <mbedtls/base64.h>
 
 namespace {
 constexpr int Clock = 14;
@@ -24,6 +25,25 @@ SPIClass lcdSpi(HSPI);
 Adafruit_ILI9341 ili9341(&lcdSpi, DataCommand, ChipSelect, -1);
 Adafruit_ST7789 st7789(&lcdSpi, ChipSelect, DataCommand, -1);
 Adafruit_SPITFT *lcd = &ili9341;
+int screenshotRow = -1;
+
+void setReadRange(uint8_t command, uint16_t first, uint16_t last) {
+    uint8_t bounds[] = {uint8_t(first >> 8), uint8_t(first), uint8_t(last >> 8), uint8_t(last)};
+    ili9341.sendCommand(command, bounds, sizeof(bounds));
+}
+
+void readPixelRow(uint8_t *rgb, int row) {
+    setReadRange(ILI9341_PASET, row, row);
+    lcdSpi.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE0));
+    digitalWrite(ChipSelect, LOW);
+    digitalWrite(DataCommand, LOW);
+    lcdSpi.transfer(ILI9341_RAMRD);
+    digitalWrite(DataCommand, HIGH);
+    lcdSpi.transfer(0);  // The controller returns one dummy byte before RGB666 data.
+    lcdSpi.transferBytes(nullptr, rgb, ScreenWidth * 3);
+    digitalWrite(ChipSelect, HIGH);
+    lcdSpi.endTransaction();
+}
 
 bool clockBit() {
     delayMicroseconds(2);
@@ -177,4 +197,53 @@ void drawDisplay(const Weather *weather, const char *status, bool ready) {
 
     lcd->fillRect(0, 218, ScreenWidth, 22, Card);
     label(12, 225, status, ready ? Accent : Warning);
+}
+
+void beginScreenshot() {
+    if (lcd != &ili9341) {
+        Serial.println("FIELD ERROR: LCD readback is supported on the ILI9341 only");
+        return;
+    }
+    if (screenshotRow >= 0) {
+        Serial.println("FIELD ERROR: LCD capture already in progress");
+        return;
+    }
+    setReadRange(ILI9341_CASET, 0, ScreenWidth - 1);
+    screenshotRow = 0;
+    Serial.printf("SCREEN %d %d RGB565\n", ScreenWidth, lcd->height());
+}
+
+bool streamScreenshot() {
+    if (screenshotRow < 0) {
+        return false;
+    }
+
+    constexpr size_t RowBytes = ScreenWidth * 2;
+    char line[20 + ((RowBytes + 2) / 3) * 4];
+    if (Serial.availableForWrite() < int(sizeof(line))) {
+        return true;
+    }
+
+    uint8_t pixels[ScreenWidth * 3];
+    readPixelRow(pixels, screenshotRow);
+    for (int x = 0; x < ScreenWidth; ++x) {
+        uint16_t color = ((pixels[x * 3] & 0xf8) << 8) |
+                         ((pixels[x * 3 + 1] & 0xfc) << 3) |
+                         (pixels[x * 3 + 2] >> 3);
+        pixels[x * 2] = color >> 8;
+        pixels[x * 2 + 1] = color;
+    }
+
+    size_t prefix = snprintf(line, sizeof(line), "SCREEN_ROW %d ", screenshotRow);
+    size_t encoded = 0;
+    mbedtls_base64_encode(reinterpret_cast<unsigned char *>(line + prefix), sizeof(line) - prefix,
+                          &encoded, pixels, RowBytes);
+    line[prefix + encoded] = '\n';
+    Serial.write(reinterpret_cast<const uint8_t *>(line), prefix + encoded + 1);
+    if (++screenshotRow == lcd->height()) {
+        setReadRange(ILI9341_PASET, 0, lcd->height() - 1);
+        screenshotRow = -1;
+        return false;
+    }
+    return true;
 }

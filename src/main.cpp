@@ -94,6 +94,8 @@ void handleSerialLine() {
                       connected ? "connected" : credentials.ssid[0] ? "connecting" : "unconfigured",
                       haveWeather ? current.observed : "none", preview ? "usb" : haveWeather ? "nws" : "none",
                       weatherBeaconRounds(), WiFi.getMode() == WIFI_STA ? "station-only" : "unexpected-mode");
+    } else if (strcmp(command, "screenshot") == 0) {
+        beginScreenshot();
     } else if (strcmp(command, "wifi") == 0) {
         if (!configureWifi(request.as<JsonObjectConst>())) {
             Serial.println("FIELD ERROR: Wi-Fi details invalid or could not be saved");
@@ -146,6 +148,7 @@ const char *displayStatus(bool advertising) {
 }
 
 void setup() {
+    Serial.setTxBufferSize(2048);
     Serial.begin(115200);
     beginDisplay();
     preferences.begin("wifiweather", false);
@@ -211,7 +214,7 @@ void loop() {
     }
     const char *status = displayStatus(advertising);
     static const char *previousStatus = nullptr;
-    if (redraw || status != previousStatus) {
+    if (!streamScreenshot() && (redraw || status != previousStatus)) {
         drawDisplay(haveWeather ? &current : nullptr, status, advertising);
         previousStatus = status;
         redraw = false;
