@@ -1,3 +1,3 @@
 #pragma once
 
-constexpr char FirmwareVersion[] = "0.4.0";
+constexpr char FirmwareVersion[] = "0.5.0";
