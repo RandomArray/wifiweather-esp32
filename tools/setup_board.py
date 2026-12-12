@@ -27,10 +27,16 @@ def send(port, data):
     port.flush()
 
 
+class GarbledRequest(SystemExit):
+    """The board received a corrupted line, usually while rebooting or busy."""
+
+
 def wait_for(port, prefix, timeout=5, echo=True):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         line = port.readline().decode("utf-8", "replace").strip()
+        if line == "FIELD ERROR: invalid request":
+            raise GarbledRequest("invalid request")
         if line.startswith("FIELD ERROR:"):
             raise SystemExit(line.removeprefix("FIELD ERROR: "))
         if line.startswith(prefix):
@@ -45,7 +51,7 @@ def read_status(port):
         send(port, {"command": "status"})
         try:
             line = wait_for(port, "STATUS ", echo=False)
-        except TimeoutError:
+        except (TimeoutError, GarbledRequest):
             print("Status response missing or interrupted; retrying.", file=sys.stderr)
             continue
         body, separator, checksum = line.rpartition(" crc=")
@@ -137,19 +143,36 @@ def get_preview(station):
     return {"command": "preview", "station": station, "properties": {key: properties.get(key) for key in fields}}
 
 
+def read_networks(port):
+    send(port, {"command": "networks"})
+    return json.loads(wait_for(port, "NETWORKS ", echo=False).removeprefix("NETWORKS "))
+
+
+def show_networks(report):
+    print("Saved networks (newest first):")
+    for name in report["saved"] or ["(none)"]:
+        print(f"  {name}{'  [connected]' if name == report['connected'] else ''}")
+    if report["nearby"]:
+        print("In range from the last scan:")
+        for entry in report["nearby"]:
+            saved = "  [saved]" if entry["ssid"] in report["saved"] else ""
+            print(f"  {entry['ssid']}  {entry['rssi']} dBm{'' if entry['secured'] else '  open'}{saved}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="Serial port, for example COM7")
-    parser.add_argument("action", choices=("wifi", "station", "timezone", "colors", "clock", "page", "status", "preview"))
-    parser.add_argument("value", nargs="?", metavar="page|hours",
+    parser.add_argument("action", choices=("wifi", "networks", "forget", "station", "timezone", "colors", "clock",
+                                           "page", "status", "preview"))
+    parser.add_argument("value", nargs="?", metavar="page|hours|ssid",
                         help="page name for page (now, history, moon, solar, satellite, radar, settings, about, menu); "
-                             "12 or 24 for clock")
+                             "12 or 24 for clock; saved network name for forget")
     args = parser.parse_args()
     pages = ("now", "history", "moon", "solar", "satellite", "radar", "settings", "about", "menu")
     if args.action in ("page", "clock") and not args.value:
         parser.error(f"the {args.action} command needs a value")
-    if args.action not in ("page", "clock") and args.value:
-        parser.error("only the page and clock commands take a value")
+    if args.action not in ("page", "clock", "forget") and args.value:
+        parser.error("only the page, clock, and forget commands take a value")
     if args.action == "page" and args.value not in pages:
         parser.error(f"choose a page from: {', '.join(pages)}")
     if args.action == "clock" and args.value not in ("12", "24"):
@@ -176,6 +199,20 @@ def main():
             command, reply = {"command": "timezone", **prompt_timezone(status["timezone"])}, "TIMEZONE SAVED"
         elif args.action == "colors":
             command, reply = prompt_colors(status), "COLORS SAVED"
+        elif args.action in ("networks", "forget"):
+            if "known" not in status:
+                raise SystemExit("Update the board firmware to manage saved networks.")
+            report = read_networks(port)
+            if args.action == "networks":
+                show_networks(report)
+                return
+            name = args.value
+            if not name:
+                show_networks(report)
+                name = input("Network to forget: ").strip()
+            if name not in report["saved"]:
+                raise SystemExit(f"{name!r} is not a saved network.")
+            command, reply = {"command": "forget", "ssid": name}, "NETWORK FORGOTTEN"
         elif args.action == "clock":
             if "clock_hours" not in status:
                 raise SystemExit("Update the board firmware to choose a 12/24-hour clock.")
