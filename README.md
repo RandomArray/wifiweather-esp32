@@ -19,7 +19,15 @@ Swipe left or right to cycle through pages. Tap the bottom handle or drag upward
 - **Settings** lets you change Wi-Fi, pick a time zone, change the NOAA station, or open the Display controls. **Clock format** at the bottom switches every clock and timestamp between 12-hour (`09:41 PM`) and 24-hour (`21:41`) time with one tap. The choice is saved right away and survives restarts; 12-hour is the default.
 - **About** shows the installed firmware version, display type, station, time zone, and project address.
 
-In **Settings → Wi-Fi**, select a network or tap **Other** to enter a hidden network name. Use the key left of **Space** to switch between lowercase, uppercase, and symbols. The board tests the connection before saving and reconnects to the saved network if the test fails.
+In **Settings → Wi-Fi**, select a network or tap **Other** to enter a hidden network name. Use the key left of **Space** to switch between lowercase, uppercase, and symbols. The board tests the connection before saving and reconnects to a saved network if the test fails.
+
+### Saved networks
+
+The board remembers up to eight Wi-Fi networks, newest first, so joining a work or guest network no longer replaces your home network. The network list tags entries as **Connected** or **Saved**; tapping a saved network rejoins it without asking for the password again. When the board starts or loses its connection, it first retries the network it last used. If that fails, it scans and tries the saved networks it can see, strongest signal first. Each attempt gives up after 15 seconds, and if none connect the board waits 30 seconds before starting over. Scanning works while disconnected, because the board pauses any pending join before each scan.
+
+Tap **Saved** in the Networks header to review remembered networks. Tap a network once to select it, then tap again to forget it. Forgetting the current network disconnects it and moves on to the next saved one. Firmware before v0.5.0 stored a single network; it is migrated automatically, so join any other networks once more to add them to the list.
+
+When the board restarts without internet access, Now shows the last saved observation instead of **Waiting for weather**, and it doesn't broadcast weather SSIDs until a live reading arrives.
 
 Tap **Show** beside the password heading to check what you typed, then **Hide** to mask it again. Passwords start masked each time you open the editor. Keyboard keys invert their colors while pressed and remain highlighted briefly after release.
 
@@ -48,7 +56,7 @@ Touching the screen pauses the tour for 30 seconds; holding a touch, opening the
 - Satellite JPEGs are **300×300** (**250×250** for Alaska), capped at **256 KiB**, streamed directly to LittleFS, and decoded from flash in small blocks. No satellite-sized RAM buffer is allocated. The worst case is four maximum-sized solar images, satellite and radar files, and one in-flight replacement: about **960 KiB** before small headers and filesystem overhead, still inside the separate 1.375 MiB cache partition.
 - Cache replacements use temporary files and rename so an interrupted download does not overwrite the previous good file. Page changes do not write settings to flash.
 
-The board has **4 MiB** of flash, not a 4 MiB application slot. The existing partition layout is unchanged: two **1.25 MiB** firmware slots plus a **1.375 MiB** filesystem, NVS settings, and system data. The v0.4.0 image is **1,124,608 bytes** as `firmware.bin` (**85.80%** of its slot; PlatformIO reports 1,118,025 bytes of program data), leaving **186,112 bytes**, about **182 KiB**, free. Radar support, including the GIF decoder, added about 8 KB. Static RAM is **57,828 bytes**. On hardware, after a full 11-view tour with all solar filters, satellite, and radar cached (**176 KiB** of LittleFS), the minimum free heap was **95,168 bytes** and the largest free block was **110,580 bytes**. Standard size optimization and already-compressed images keep the firmware small without risky executable compression.
+The board has **4 MiB** of flash, not a 4 MiB application slot. The existing partition layout is unchanged: two **1.25 MiB** firmware slots plus a **1.375 MiB** filesystem, NVS settings, and system data. The v0.5.0 image is **1,134,656 bytes** as `firmware.bin` (**86.57%** of its slot; PlatformIO reports 1,128,073 bytes of program data), leaving **176,064 bytes**, about **172 KiB**, free. Radar support, including the GIF decoder, added about 8 KB; saved networks and reconnect handling added about 10 KB. Static RAM is **58,956 bytes**. On hardware, after a full 11-view tour with all solar filters, satellite, and radar cached (**176 KiB** of LittleFS), the minimum free heap was **95,168 bytes** and the largest free block was **110,580 bytes**. Standard size optimization and already-compressed images keep the firmware small without risky executable compression.
 
 Only a completely erased filesystem partition is automatically initialized as LittleFS. If unknown data prevent mounting, the firmware preserves them, reports the cache as unavailable, and still rate-limits requests. Back up that partition before deliberately initializing it; do not erase the whole chip or use `uploadfs` over a cache you want to retain.
 
@@ -104,7 +112,7 @@ The [latest GitHub release](https://github.com/RandomArray/wifiweather-esp32/rel
 
 ## Back up and install
 
-Close any serial monitor before connecting. Replace `COM7` with your board's serial port. On Windows with Python installed, run these from the repository directory.
+Close any serial monitor before connecting. Replace `COM7` with your board's serial port. The number can change with a different USB port or cable; check **Device Manager → Ports (COM & LPT)** for the CH340 device. On Windows with Python installed, run these from the repository directory.
 
 ```powershell
 python -m venv .venv
@@ -134,6 +142,8 @@ To update individual settings over USB, use these commands from the same Python 
 .\.venv\Scripts\python tools/setup_board.py COM7 clock 24
 ```
 
+`setup_board.py COM7 wifi` adds the network to the saved list. `networks` lists saved and nearby networks, and `forget` removes a saved network (it prompts for the name, or pass it after the command).
+
 The `colors` command accepts six-digit HTML hex values for the background, text, and accent. Press Enter at a color prompt to keep that value. `clock 12` or `clock 24` sets the clock format, the same as the Settings toggle.
 
 Run `tools/setup_board.py COM7 preview` to send an observation for the saved station from the PC to an unconfigured board for a temporary LCD and SSID check. Resetting the board clears the preview.
@@ -156,7 +166,15 @@ Close serial monitors and leave the touchscreen idle while running:
 .\.venv\Scripts\python tools/test_settings.py COM7
 ```
 
-This checks progressive scan results and navigation races, recovery after trying a nonexistent network, city/ZIP station search, themes, brightness, manual refresh, and LCD-rendered password masking/key feedback using dummy text. It briefly disconnects Wi-Fi and restores the saved network; it never reads or prints Wi-Fi credentials. Add `--persist` to also test touchscreen station/time-zone changes across reboots, then restore their original values. Successful connection to a different network still needs a manual touchscreen test.
+This checks progressive scan results and navigation races, recovery after trying a nonexistent network, city/ZIP station search, themes, brightness, manual refresh, and LCD-rendered password masking/key feedback using dummy text. It briefly disconnects Wi-Fi and restores the saved network; it never reads or prints Wi-Fi credentials. Add `--persist` to also test touchscreen station/time-zone changes across reboots, then restore their original values. 
+
+To test saved networks, join a reachable network from the touchscreen list, then check reboot persistence, saved-network fallback, and two-tap forget:
+
+```powershell
+.\.venv\Scripts\python tools/test_wifi.py COM7 "Your network"
+```
+
+It prompts for the password without echoing it (or reads `WIFIWEATHER_TEST_PASSWORD`) and never prints it. The test also scans while offline, saves a temporary unreachable network to confirm fallback, and then forgets that network.
 
 For timing, caching, reboot persistence, and runtime memory checks:
 
