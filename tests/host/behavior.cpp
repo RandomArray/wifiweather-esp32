@@ -75,7 +75,8 @@ void scanStatusIsolation() {
     SetupUi ui;
     ui.open(SetupPanel::Networks);
     for (auto panel : {SetupPanel::Home, SetupPanel::Timezones, SetupPanel::Station,
-                       SetupPanel::Editor, SetupPanel::Display, SetupPanel::Slideshow, SetupPanel::Slides}) {
+                       SetupPanel::Editor, SetupPanel::Display, SetupPanel::Slideshow, SetupPanel::Slides,
+                       SetupPanel::Saved}) {
         ui.open(panel);
         unsigned count = ui.count;
         WiFi.complete({{"Example", -50}});
@@ -118,6 +119,140 @@ void clockFormats() {
     ui.open(SetupPanel::Timezones);
     assert(ui.tap(270, 210) == SetupAction::None);
     std::cout << "PASS: 12/24-hour formats rewrite only clock fields; Settings toggle reports changes only\n";
+}
+
+Credentials credentials(const char *ssid, const char *password = "password1") {
+    Credentials entry{};
+    std::snprintf(entry.ssid, sizeof(entry.ssid), "%s", ssid);
+    std::snprintf(entry.password, sizeof(entry.password), "%s", password);
+    return entry;
+}
+
+void knownNetworks() {
+    KnownNetworks known;
+    assert(known.remember(credentials("Home")) && known.remember(credentials("Work guest", "")));
+    assert(known.count == 2 && known.find("Work guest") == 0 && known.find("Home") == 1);
+    assert(!known.remember(credentials("Work guest", "")));
+    assert(known.remember(credentials("Home", "changed99")) && known.find("Home") == 0);
+    assert(std::string(known.list[0].password) == "changed99" && known.count == 2);
+    for (unsigned i = 0; i < KnownNetworkLimit; ++i) known.remember(credentials(("Net " + std::to_string(i)).c_str()));
+    assert(known.count == KnownNetworkLimit && known.find("Home") < 0 && known.find("Work guest") < 0);
+    assert(known.find("Net 7") == 0 && known.find("Net 0") == 7);
+    assert(known.forget("Net 4") && !known.forget("Net 4") && known.count == KnownNetworkLimit - 1);
+    assert(known.find("Net 3") == 3 && known.list[KnownNetworkLimit - 1].ssid[0] == '\0');
+
+    KnownNetworks flash = known;
+    flash.list[1] = flash.list[0];
+    std::memset(flash.list[2].ssid, 'x', sizeof(flash.list[2].ssid));
+    flash.list[3].ssid[0] = '\0';
+    assert(flash.sanitize() && flash.count == KnownNetworkLimit - 3 && flash.find("Net 7") == 0);
+    assert(std::strlen(flash.list[1].ssid) == 32);
+    for (unsigned i = 0; i < flash.count; ++i) assert(flash.list[i].ssid[0]);
+    KnownNetworks corrupt = known;
+    corrupt.count = KnownNetworkLimit + 1;
+    assert(!corrupt.sanitize());
+    corrupt = known;
+    corrupt.version = 0;
+    assert(!corrupt.sanitize());
+    std::cout << "PASS: Saved networks are newest-first, update passwords, evict oldest and repair flash data\n";
+}
+
+void reconnectPolicy() {
+    KnownNetworks known;
+    for (const char *name : {"Cabin", "Home", "Work guest"}) known.remember(credentials(name));
+    WifiLink link;
+    const WifiChoice none[1]{};
+    assert(link.update(0, false, false, false, known, none, 0) == LinkCommand::Join && link.target == 0);
+    assert(link.update(JoinTimeoutMs - 1, false, false, false, known, none, 0) == LinkCommand::None);
+    // A disconnect inside the grace period is the previous attempt being torn down.
+    assert(link.update(JoinFailureGraceMs - 1, false, true, false, known, none, 0) == LinkCommand::None);
+    assert(link.update(JoinFailureGraceMs, false, true, false, known, none, 0) == LinkCommand::Scan);
+    assert(link.update(5000, false, false, true, known, none, 0) == LinkCommand::None);
+    const WifiChoice seen[] = {{"Neighbor", -30, true}, {"Cabin", -85, true}, {"Work guest", -70, false}, {"Home", -50, true}};
+    // The direct attempt already failed, so the strongest other saved network goes next.
+    assert(link.update(9000, false, false, false, known, seen, 4) == LinkCommand::Join && link.target == 1);
+    assert(link.update(9000 + JoinTimeoutMs, false, false, false, known, seen, 4) == LinkCommand::Join);
+    assert(link.target == 2);
+    uint32_t now = 9000 + 2 * JoinTimeoutMs;
+    assert(link.update(now, false, false, false, known, seen, 4) == LinkCommand::Stop);
+    assert(link.state == WifiLink::State::Waiting);
+    assert(link.update(now + LinkRetryMs - 1, false, false, false, known, seen, 4) == LinkCommand::None);
+    now += LinkRetryMs;
+    assert(link.update(now, false, false, false, known, seen, 4) == LinkCommand::Join && link.target == 0);
+    link.scanStarted();
+    assert(link.state == WifiLink::State::Scanning);
+    assert(link.update(now + 1, false, false, true, known, none, 0) == LinkCommand::None);
+    assert(link.update(now + 2, false, false, false, known, seen, 4) == LinkCommand::Join && link.target == 1);
+    assert(link.update(now + 3, true, false, false, known, seen, 4) == LinkCommand::None);
+    assert(link.state == WifiLink::State::Online && link.tried == 0);
+    assert(link.update(now + 4, true, true, false, known, seen, 4) == LinkCommand::None);
+    // Losing the connection retries that network before scanning again.
+    assert(link.update(now + 5, false, false, false, known, seen, 4) == LinkCommand::Join && link.target == 1);
+    known.forget("Home");
+    known.forget("Work guest");
+    known.forget("Cabin");
+    assert(link.update(now + 6, false, false, false, known, seen, 4) == LinkCommand::Stop);
+    assert(link.state == WifiLink::State::Off && link.update(now + 7, false, false, false, known, seen, 4) == LinkCommand::None);
+    std::cout << "PASS: Reconnects try the last network, then the strongest saved ones in range, then rest the radio\n";
+}
+
+unsigned scanPauses = 0;
+
+void savedNetworkPanels() {
+    resetRadio();
+    SetupUi ui;
+    scanPauses = 0;
+    ui.beforeScan = [] { ++scanPauses; };
+    std::strcpy(ui.saved[0], "Home");
+    std::strcpy(ui.saved[1], "Work guest");
+    ui.savedCount = 2;
+    std::strcpy(ui.current, "Home");
+    ui.open(SetupPanel::Networks);
+    assert(scanPauses == 1 && ui.scanning);
+    WiFi.complete({{"Work guest", -70, 0}, {"Home", -40}, {"Neighbor", -60}});
+    ui.pollScan();
+    Adafruit_GFX lcd;
+    drawDeviceSetup(lcd, ui, "KEXM", "UTC", true, 0, 0xffff, 0xffe0);
+    bool savedTag = false, connectedTag = false;
+    for (const auto &label : lcd.labels) {
+        savedTag |= label.text == "Saved  Open  -70 dBm";
+        connectedTag |= label.text == "Connected  Secured  -40 dBm";
+    }
+    assert(savedTag && connectedTag);
+    assert(ui.tap(125, 80) == SetupAction::JoinSaved && std::string(ui.network) == "Work guest");
+    assert(ui.tap(125, 111) == SetupAction::None && ui.panel == SetupPanel::Networks && ui.notice);
+    assert(ui.tap(125, 143) == SetupAction::None && ui.panel == SetupPanel::Editor);
+    assert(std::string(ui.network) == "Neighbor" && ui.passwordRequired);
+    ui.tap(280, 48);
+    assert(ui.panel == SetupPanel::Networks && ui.count == 3 && scanPauses == 1);
+
+    assert(ui.tap(210, 48) == SetupAction::None && ui.panel == SetupPanel::Saved && ui.count == 2);
+    assert(ui.tap(125, 111) == SetupAction::None && ui.forgetRow == 1);
+    Adafruit_GFX confirm;
+    drawDeviceSetup(confirm, ui, "KEXM", "UTC", true, 0, 0xffff, 0xffe0);
+    bool armed = false;
+    for (const auto &label : confirm.labels) armed |= label.text == "Tap again to forget";
+    assert(armed);
+    assert(ui.tap(125, 80) == SetupAction::None && ui.forgetRow == 0);
+    assert(ui.tap(125, 80) == SetupAction::Forget && std::string(ui.network) == "Home" && ui.forgetRow == -1);
+    ui.tap(280, 48);
+    assert(ui.panel == SetupPanel::Networks && ui.count == 3);
+    finishScan(ui);
+    ui.savedCount = 0;
+    ui.open(SetupPanel::Saved);
+    assert(ui.count == 0 && ui.notice);
+    ui.open(SetupPanel::Home);
+    Adafruit_GFX home;
+    drawDeviceSetup(home, ui, "KEXM", "UTC", false, 0, 0xffff, 0xffe0);
+    bool prompt = false;
+    for (const auto &label : home.labels) prompt |= label.text == "Connect to a network";
+    ui.savedCount = 2;
+    Adafruit_GFX summary;
+    drawDeviceSetup(summary, ui, "KEXM", "UTC", false, 0, 0xffff, 0xffe0);
+    bool offline = false;
+    for (const auto &label : summary.labels) offline |= label.text == "Offline / 2 saved networks";
+    assert(prompt && offline);
+    std::cout << "PASS: Saved and connected tags, one-tap rejoin, two-tap forget and scans pause pending joins\n";
 }
 
 void scanFailuresAndBounds() {
@@ -433,6 +568,9 @@ int main(int argc, char **argv) {
     scanStatusIsolation();
     scanFailuresAndBounds();
     clockFormats();
+    knownNetworks();
+    reconnectPolicy();
+    savedNetworkPanels();
     cyclingAndMigration();
     timersAndCache();
     satelliteCoverageAndLayout();

@@ -62,6 +62,7 @@ const char *screenTitle(SetupPanel panel) {
         case SetupPanel::Editor: return "";
         case SetupPanel::Slideshow: return "Slideshow";
         case SetupPanel::Slides: return "Choose tour screens";
+        case SetupPanel::Saved: return "Saved networks";
     }
     return "";
 }
@@ -118,6 +119,7 @@ bool startScanChannel(SetupUi &setup) {
 }
 
 void startScan(SetupUi &setup) {
+    if (setup.beforeScan) setup.beforeScan();
     wifi_country_t country{};
     esp_err_t error = esp_wifi_get_country(&country);
     if (error != ESP_OK || country.schan < 1 || country.nchan < 1 || country.schan + country.nchan > 15) {
@@ -137,7 +139,9 @@ void startScan(SetupUi &setup) {
 
 void SetupUi::open(SetupPanel destination) {
     if (panel == SetupPanel::Editor && field == SetupField::Password) removePassword(*this);
+    const SetupPanel previous = panel;
     passwordVisible = false;
+    forgetRow = -1;
     pressedKey = -1;
     keyHeld = false;
     panel = destination;
@@ -148,9 +152,13 @@ void SetupUi::open(SetupPanel destination) {
     switch (panel) {
         case SetupPanel::Networks:
             count = networkCount;
-            if (scanning) break;
-            count = networkCount = 0;
-            startScan(*this);
+            // Coming back from a network's editor or the saved list keeps the results on screen.
+            if (scanning || (networkCount && (previous == SetupPanel::Editor || previous == SetupPanel::Saved))) break;
+            scan();
+            break;
+        case SetupPanel::Saved:
+            count = savedCount;
+            if (!count) notice = "No saved networks yet.";
             break;
         case SetupPanel::Timezones: count = sizeof(Zones) / sizeof(Zones[0]); break;
         case SetupPanel::Home: count = 4; break;
@@ -177,6 +185,20 @@ bool SetupUi::pollKey() {
     if (pressedKey < 0 || keyHeld || millis() - keyReleasedAt < 150) return false;
     pressedKey = -1;
     return true;
+}
+
+void SetupUi::scan() {
+    if (scanning) return;
+    networkCount = 0;
+    if (panel == SetupPanel::Networks) count = 0;
+    startScan(*this);
+}
+
+bool SetupUi::isSaved(const char *ssid) const {
+    for (unsigned i = 0; i < savedCount; ++i) {
+        if (strcmp(saved[i], ssid) == 0) return true;
+    }
+    return false;
 }
 
 bool SetupUi::pollScan() {
@@ -227,6 +249,10 @@ SetupAction SetupUi::tap(int x, int y) {
         notice = nullptr;
         return SetupAction::None;
     }
+    if (panel == SetupPanel::Networks && y >= 37 && y < 63 && x >= 178 && x < 250) {
+        open(SetupPanel::Saved);
+        return SetupAction::None;
+    }
     if (y >= 37 && y < 63 && x >= 254) {
         if (busy && panel == SetupPanel::Editor && field == SetupField::Password) return SetupAction::None;
         SetupPanel destination = SetupPanel::Home;
@@ -238,6 +264,8 @@ SetupAction SetupUi::tap(int x, int y) {
             destination = SetupPanel::Slideshow;
         } else if (panel == SetupPanel::Slideshow) {
             destination = SetupPanel::Display;
+        } else if (panel == SetupPanel::Saved) {
+            destination = SetupPanel::Networks;
         }
         open(destination);
         return SetupAction::None;
@@ -303,10 +331,24 @@ SetupAction SetupUi::tap(int x, int y) {
             break;
         }
         case SetupPanel::Networks:
+            if (current[0] && strcmp(current, networks[row].ssid) == 0) {
+                notice = "Already connected to this network.";
+                break;
+            }
             strcpy(network, networks[row].ssid);
+            if (isSaved(network)) return SetupAction::JoinSaved;
             passwordRequired = networks[row].secured;
             beginEditor(*this, SetupField::Password);
             break;
+        case SetupPanel::Saved:
+            if (forgetRow != int(row)) {
+                forgetRow = int(row);
+                notice = nullptr;
+                break;
+            }
+            forgetRow = -1;
+            strcpy(network, saved[row]);
+            return SetupAction::Forget;
         case SetupPanel::Timezones:
             selectedZone = row;
             return SetupAction::Timezone;
@@ -357,7 +399,10 @@ void drawDeviceSetup(Adafruit_GFX &lcd, const SetupUi &setup, const char *statio
                      setup.scanChannel, setup.networkCount);
             label(lcd, 12, 59, progress, text);
         } else if (setup.scanNotice) label(lcd, 12, 59, setup.scanNotice, text);
+    } else if (setup.panel == SetupPanel::Saved && setup.count) {
+        label(lcd, 12, 59, "Newest first. Tap twice to forget.", text);
     }
+    if (setup.panel == SetupPanel::Networks) button(lcd, 178, 39, 70, 22, "Saved", surface, accent);
     if (setup.panel == SetupPanel::Editor) {
         if (setup.field == SetupField::Password) {
             button(lcd, 190, 39, 58, 22, setup.passwordVisible ? "Hide" : "Show", surface, accent);
@@ -407,19 +452,31 @@ void drawDeviceSetup(Adafruit_GFX &lcd, const SetupUi &setup, const char *statio
         lcd.fillRoundRect(12, y, 296, RowHeight - 3, 4, surface);
         const char *primary = "";
         const char *detail = "";
-        char networkInfo[29];
+        char networkInfo[40];
         switch (setup.panel) {
             case SetupPanel::Home: {
                 const char *labels[] = {"Wi-Fi", "Time zone", "Weather station", "Display"};
-                const char *details[] = {connected ? "Connected / change network" : "Connect to a network", timezone, station, "Colors, brightness, refresh"};
+                if (setup.savedCount) {
+                    snprintf(networkInfo, sizeof(networkInfo), "%s / %u saved network%s", connected ? "Connected" : "Offline",
+                             setup.savedCount, setup.savedCount == 1 ? "" : "s");
+                }
+                const char *details[] = {setup.savedCount ? networkInfo : "Connect to a network", timezone, station,
+                                         "Colors, brightness, refresh"};
                 primary = labels[row];
                 detail = details[row];
                 break;
             }
             case SetupPanel::Networks:
                 primary = setup.networks[row].ssid;
-                snprintf(networkInfo, sizeof(networkInfo), "%s  %d dBm", setup.networks[row].secured ? "Secured" : "Open", setup.networks[row].strength);
+                snprintf(networkInfo, sizeof(networkInfo), "%s%s  %d dBm",
+                         strcmp(setup.current, primary) == 0 ? "Connected  " : setup.isSaved(primary) ? "Saved  " : "",
+                         setup.networks[row].secured ? "Secured" : "Open", setup.networks[row].strength);
                 detail = networkInfo;
+                break;
+            case SetupPanel::Saved:
+                primary = setup.saved[row];
+                detail = setup.forgetRow == int(row) ? "Tap again to forget"
+                         : strcmp(setup.current, primary) == 0 ? "Connected" : row == 0 ? "Most recent" : "Saved";
                 break;
             case SetupPanel::Timezones: primary = Zones[row].name; detail = Zones[row].zone; break;
             case SetupPanel::Station:

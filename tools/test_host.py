@@ -55,6 +55,13 @@ class StatusTransport(unittest.TestCase):
             read_status(port)
         self.assertEqual(len(port.writes), 3)
 
+    def test_garbled_request_is_resent(self):
+        body = "STATUS wifi=connected version=0.5.0 page=now"
+        port = FakePort("FIELD ERROR: invalid request", framed(body))
+        with redirect_stderr(StringIO()):
+            self.assertEqual(read_status(port)["page"], "now")
+        self.assertEqual(len(port.writes), 2)
+
     def test_timeout_retries_and_legacy_compatibility(self):
         legacy = "STATUS wifi=connected version=0.3.0 page=now"
         port = FakePort(legacy)
@@ -84,7 +91,7 @@ def main():
             f'-DHOST_FIXTURES="{(ROOT / "tests" / "host" / "fixtures").as_posix()}"',
             str(ROOT / "tests" / "host" / "behavior.cpp"), str(ROOT / "src" / "setup_ui.cpp"),
             str(ROOT / "src" / "view_policy.cpp"), str(ROOT / "src" / "gif_decoder.cpp"),
-            str(ROOT / "src" / "clock.cpp"), "-o", str(executable),
+            str(ROOT / "src" / "clock.cpp"), str(ROOT / "src" / "wifi_networks.cpp"), "-o", str(executable),
         ], check=True, cwd=ROOT)
         subprocess.run([str(executable)] + (["--simulate"] if args.simulate else []), check=True)
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(StatusTransport))

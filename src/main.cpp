@@ -12,6 +12,7 @@
 #include "version.h"
 #include "weather.h"
 #include "solar_cache.h"
+#include "wifi_networks.h"
 
 namespace {
 constexpr uint32_t RefreshInterval = 15 * 60 * 1000;
@@ -21,12 +22,7 @@ constexpr uint8_t MinimumBrightness = 32;
 constexpr uint32_t WeatherRequest = 1;
 constexpr uint32_t OnlineRequestReady = 2;
 
-enum class WifiTrialStage { None, Disconnecting, Connecting, RestoringDisconnecting, RestoringConnecting };
-
-struct Credentials {
-    char ssid[33];
-    char password[65];
-};
+enum class WifiTrialStage { None, Disconnecting, Connecting };
 
 struct Settings {
     Credentials wifi;
@@ -43,6 +39,11 @@ struct FetchResult {
 struct StoredHistory {
     char station[StationCodeLength + 1];
     WeatherHistory history;
+};
+
+struct StoredWeather {
+    char station[StationCodeLength + 1];
+    Weather weather;
 };
 
 Preferences preferences;
@@ -92,9 +93,13 @@ unsigned radarCacheHits = 0;
 const char *radarStatus = nullptr;
 bool solarFull = false;
 Credentials trialWifi{};
+bool trialSaved = false;
 WifiTrialStage wifiTrial = WifiTrialStage::None;
 uint32_t trialDeadline = 0;
-const char *trialFailure = nullptr;
+KnownNetworks known{};
+WifiLink link;
+volatile uint32_t disconnectedAt = 0;
+bool restoredWeather = false;
 Weather current{};
 WeatherNames names{};
 char serialLine[2048];
@@ -331,7 +336,16 @@ void showWeather(const Weather &weather, bool fromUsb) {
     names = weatherNames(settings.station, weather);
     haveWeather = true;
     preview = fromUsb;
+    restoredWeather = false;
     lastReading = millis();
+    if (!fromUsb) {
+        StoredWeather stored{};
+        strcpy(stored.station, settings.station);
+        stored.weather = weather;
+        if (preferences.putBytes("lastwx", &stored, sizeof(stored)) != sizeof(stored)) {
+            Serial.println("Could not save last observation");
+        }
+    }
     redraw = true;
     char observed[36];
     formatLocalTime(observed, sizeof(observed), current.sample.observed, "%m/%d/%Y %I:%M %p %Z");
@@ -377,87 +391,147 @@ void beginWifi(const Credentials &wifi) {
     WiFi.begin(wifi.ssid, wifi.password);
 }
 
-void startWifiTrial() {
+void syncSavedNetworks() {
+    setupUi.savedCount = known.count;
+    for (unsigned i = 0; i < KnownNetworkLimit; ++i) {
+        strcpy(setupUi.saved[i], i < known.count ? known.list[i].ssid : "");
+    }
+    redraw = true;
+}
+
+bool storeKnown(const KnownNetworks &update) {
+    if (preferences.putBytes("networks", &update, sizeof(update)) != sizeof(update)) {
+        Serial.println("Could not save Wi-Fi networks");
+        return false;
+    }
+    known = update;
+    syncSavedNetworks();
+    return true;
+}
+
+void startWifiTrial(const Credentials &candidate, bool saved) {
     if (setupUi.scanning) {
         setupUi.notice = "Wait for the Wi-Fi scan to finish.";
         return;
     }
-    size_t length = strlen(setupUi.input);
-    if (length == 64 && strspn(setupUi.input, "0123456789abcdefABCDEF") != 64) {
-        setupUi.notice = "Use up to 63 chars or a 64-digit hex key.";
-        return;
-    }
-    strcpy(trialWifi.ssid, setupUi.network);
-    strcpy(trialWifi.password, setupUi.input);
+    trialWifi = candidate;
+    trialSaved = saved;
     memset(setupUi.input, 0, sizeof(setupUi.input));
     setupUi.passwordVisible = false;
     setupUi.busy = true;
     setupUi.notice = "Testing connection...";
-    WiFi.setAutoReconnect(false);
+    link.reset();
     WiFi.disconnect(false, false);
     wifiTrial = WifiTrialStage::Disconnecting;
     trialDeadline = millis() + 3500;
 }
 
-void restoreWifi(uint32_t now, const char *failure) {
-    trialFailure = failure;
-    Serial.println(failure);
-    memset(&trialWifi, 0, sizeof(trialWifi));
-    setupUi.notice = "Restoring saved connection...";
-    WiFi.disconnect(false, false);
-    wifiTrial = WifiTrialStage::RestoringDisconnecting;
-    trialDeadline = now + 3500;
-    redraw = true;
+void startTypedWifiTrial() {
+    size_t length = strlen(setupUi.input);
+    if (length == 64 && strspn(setupUi.input, "0123456789abcdefABCDEF") != 64) {
+        setupUi.notice = "Use up to 63 chars or a 64-digit hex key.";
+        return;
+    }
+    Credentials candidate{};
+    strcpy(candidate.ssid, setupUi.network);
+    strcpy(candidate.password, setupUi.input);
+    startWifiTrial(candidate, false);
 }
 
-void finishWifiTrial(const char *notice) {
+// The reconnect policy takes over again and rejoins the best saved network.
+void failWifiTrial(const char *failure) {
+    Serial.println(failure);
+    memset(&trialWifi, 0, sizeof(trialWifi));
+    WiFi.disconnect(false, false);
     wifiTrial = WifiTrialStage::None;
     setupUi.busy = false;
-    setupUi.notice = notice;
-    WiFi.setAutoReconnect(true);
+    setupUi.notice = failure;
+    link.reset();
     redraw = true;
 }
 
 void serviceWifiTrial(uint32_t now) {
     if (wifiTrial == WifiTrialStage::None) return;
-    const bool restoring = wifiTrial == WifiTrialStage::RestoringDisconnecting ||
-                           wifiTrial == WifiTrialStage::RestoringConnecting;
-    if ((wifiTrial == WifiTrialStage::Disconnecting || wifiTrial == WifiTrialStage::RestoringDisconnecting) &&
-        WiFi.status() != WL_CONNECTED) {
-        if (restoring && !settings.wifi.ssid[0]) {
-            finishWifiTrial(trialFailure);
-            return;
-        }
-        beginWifi(restoring ? settings.wifi : trialWifi);
-        wifiTrial = restoring ? WifiTrialStage::RestoringConnecting : WifiTrialStage::Connecting;
+    if (wifiTrial == WifiTrialStage::Disconnecting && WiFi.status() != WL_CONNECTED) {
+        beginWifi(trialWifi);
+        wifiTrial = WifiTrialStage::Connecting;
         trialDeadline = now + 20000;
         return;
     }
-    if (wifiTrial == WifiTrialStage::RestoringConnecting && WiFi.status() == WL_CONNECTED &&
-        WiFi.SSID() == settings.wifi.ssid) {
-        Serial.println("Saved Wi-Fi restored");
-        finishWifiTrial(trialFailure);
-        return;
-    }
     if (wifiTrial == WifiTrialStage::Connecting && WiFi.status() == WL_CONNECTED && WiFi.SSID() == trialWifi.ssid) {
-        Settings update = settings;
-        update.wifi = trialWifi;
-        if (storeSettings(update)) {
+        KnownNetworks update = known;
+        update.remember(trialWifi);
+        Settings saved = settings;
+        saved.wifi = trialWifi;
+        if (storeKnown(update) && storeSettings(saved)) {
             Serial.println("WIFI SAVED");
             Serial.flush();
             ESP.restart();
         }
-        restoreWifi(now, "Connected, but settings could not save.");
-    } else if (int32_t(now - trialDeadline) < 0) {
+        failWifiTrial("Connected, but settings could not save.");
+    } else if (int32_t(now - trialDeadline) >= 0) {
+        failWifiTrial(trialSaved ? "Could not join. Forget it to re-enter." : "Could not connect. Check name/password.");
+    }
+}
+
+void forgetNetwork(const char *ssid) {
+    KnownNetworks update = known;
+    if (!update.forget(ssid)) return;
+    const bool current = connected && WiFi.SSID() == ssid;
+    if (!storeKnown(update)) {
+        setupUi.notice = "Could not save Wi-Fi networks.";
         return;
+    }
+    if (strcmp(settings.wifi.ssid, ssid) == 0) {
+        // Older firmware reads this slot; keep it pointing at a network that is still saved.
+        Settings update = settings;
+        update.wifi = known.count ? known.list[0] : Credentials{};
+        if (storeSettings(update)) settings = update;
+    }
+    Serial.println("NETWORK FORGOTTEN");
+    if (setupUi.panel == SetupPanel::Saved) {
+        setupUi.open(SetupPanel::Saved);
+        if (known.count) setupUi.notice = "Network forgotten.";
+    }
+    if (current || link.state != WifiLink::State::Online) {
+        WiFi.disconnect(false, false);
+        link.reset();
     } else {
-        if (restoring) {
-            Serial.println("Saved Wi-Fi could not reconnect");
-            finishWifiTrial("Saved Wi-Fi offline. Retry in Settings.");
-            if (settings.wifi.ssid[0] && !WiFi.reconnect()) Serial.println("Wi-Fi reconnect could not start");
-        } else {
-            restoreWifi(now, "Could not connect. Check name/password.");
-        }
+        link.target = known.find(WiFi.SSID().c_str());
+    }
+}
+
+void pauseLinkForScan() {
+    if (connected || wifiTrial != WifiTrialStage::None) return;
+    WiFi.disconnect(false, false);
+    link.scanStarted();
+}
+
+void serviceLink(uint32_t now) {
+    if (wifiTrial != WifiTrialStage::None) return;
+    const bool online = WiFi.status() == WL_CONNECTED;
+    const bool failed = link.state == WifiLink::State::Joining &&
+                        int32_t(disconnectedAt - (link.started + JoinFailureGraceMs)) >= 0;
+    switch (link.update(now, online, failed, setupUi.scanning, known, setupUi.networks, setupUi.networkCount)) {
+        case LinkCommand::Join:
+            Serial.printf("Wi-Fi joining saved network %d of %u\n", link.target + 1, known.count);
+            beginWifi(known.list[link.target]);
+            break;
+        case LinkCommand::Scan:
+            Serial.println("Wi-Fi scanning for saved networks");
+            setupUi.scan();
+            break;
+        case LinkCommand::Stop:
+            Serial.println("No saved Wi-Fi in range; retrying soon");
+            WiFi.disconnect(false, false);
+            break;
+        case LinkCommand::None: break;
+    }
+    if (online && link.state == WifiLink::State::Online && link.target > 0) {
+        // Most recently connected first, so the next boot tries this network directly.
+        KnownNetworks update = known;
+        update.remember(known.list[link.target]);
+        if (storeKnown(update)) link.target = 0;
     }
 }
 
@@ -502,6 +576,26 @@ void loadSettings() {
     }
     setenv("TZ", settings.timezoneRule, 1);
     tzset();
+
+    if (preferences.getBytesLength("networks") == sizeof(known)) preferences.getBytes("networks", &known, sizeof(known));
+    if (!known.sanitize()) known = {};
+    if (!preferences.isKey("networks") && settings.wifi.ssid[0]) {
+        // Firmware before v0.5.0 remembered only one network.
+        KnownNetworks update{};
+        update.remember(settings.wifi);
+        storeKnown(update);
+    }
+    syncSavedNetworks();
+
+    StoredWeather stored{};
+    if (preferences.getBytesLength("lastwx") == sizeof(stored) && preferences.getBytes("lastwx", &stored, sizeof(stored)) &&
+        strncmp(stored.station, settings.station, sizeof(stored.station)) == 0) {
+        current = stored.weather;
+        current.conditions[sizeof(current.conditions) - 1] = '\0';
+        names = weatherNames(settings.station, current);
+        haveWeather = true;
+        restoredWeather = true;
+    }
 
     if (preferences.getBytesLength("history") == sizeof(savedHistory)) {
         preferences.getBytes("history", &savedHistory, sizeof(savedHistory));
@@ -548,6 +642,8 @@ void saveSettings(JsonObjectConst request, const char *command) {
         Serial.println("FIELD ERROR: invalid Wi-Fi details");
         return;
     }
+    KnownNetworks networks = known;
+    if (changeWifi) networks.remember(update.wifi);
     JsonVariantConst station = request["station"];
     if (strcmp(command, "station") == 0 || !station.isNull()) {
         JsonString code = station.as<JsonString>();
@@ -560,7 +656,7 @@ void saveSettings(JsonObjectConst request, const char *command) {
         Serial.println("FIELD ERROR: invalid time zone");
         return;
     }
-    if (!storeSettings(update)) {
+    if (!storeSettings(update) || (changeWifi && !storeKnown(networks))) {
         Serial.println("FIELD ERROR: could not save board settings");
         return;
     }
@@ -665,8 +761,15 @@ void handleSetupAction(SetupAction action) {
         if (!saveClockFormat(setupUi.selectedClock24)) setupUi.notice = "Could not save clock format.";
         return;
     }
-    if (action == SetupAction::Connect) {
-        if (wifiTrial == WifiTrialStage::None) startWifiTrial();
+    if (action == SetupAction::Connect || action == SetupAction::JoinSaved) {
+        int saved = known.find(setupUi.network);
+        if (wifiTrial != WifiTrialStage::None) return;
+        if (action == SetupAction::Connect) startTypedWifiTrial();
+        else if (saved >= 0) startWifiTrial(known.list[saved], true);
+        return;
+    }
+    if (action == SetupAction::Forget) {
+        forgetNetwork(setupUi.network);
         return;
     }
     if (action == SetupAction::Timezone || action == SetupAction::Station) {
@@ -877,9 +980,9 @@ void handleSerialLine() {
                       "satellite_bytes=%u satellite_region=%d satellite_pending=%u satellite_requests=%u "
                       "satellite_cache_hits=%u satellite_fit=%u scan_channel=%u scan_networks=%u "
                       "radar_bytes=%u radar_site=%s radar_pending=%u radar_requests=%u radar_cache_hits=%u "
-                      "radar_zoom=%u solar_full=%u slide_bar=%u clock_hours=%u",
-                      connected ? "connected" : settings.wifi.ssid[0] ? "connecting" : "unconfigured",
-                      observed, preview ? "usb" : haveWeather ? "nws" : "none",
+                      "radar_zoom=%u solar_full=%u slide_bar=%u clock_hours=%u known=%u link=%u",
+                      connected ? "connected" : known.count ? "connecting" : "unconfigured",
+                      observed, preview ? "usb" : restoredWeather ? "saved" : haveWeather ? "nws" : "none",
                       weatherBeaconRounds(), WiFi.getMode() == WIFI_STA ? "station-only" : "unexpected-mode",
                       settings.station, settings.timezone, pageName(page), savedHistory.history.count(time(nullptr)),
                       static_cast<unsigned long>(rgb888(appearance.background)), static_cast<unsigned long>(rgb888(appearance.text)),
@@ -895,7 +998,8 @@ void handleSerialLine() {
                       unsigned(satelliteFrame.size), satelliteFrame.region, satellitePending,
                       satelliteRequests, satelliteCacheHits, satelliteFit, setupUi.scanChannel, setupUi.networkCount,
                       unsigned(radarFrame.size), radarFrame.site[0] ? radarFrame.site : "none", radarPending,
-                      radarRequests, radarCacheHits, radarZoom, solarFull, slideshow.bar, clock24Hour() ? 24U : 12U);
+                      radarRequests, radarCacheHits, radarZoom, solarFull, slideshow.bar, clock24Hour() ? 24U : 12U,
+                      known.count, static_cast<unsigned>(link.state));
         if (length < 0 || size_t(length) >= sizeof(response)) {
             Serial.println("FIELD ERROR: status response overflow");
             return;
@@ -905,6 +1009,30 @@ void handleSerialLine() {
         Serial.printf("%s crc=%08lX\n", response, static_cast<unsigned long>(checksum));
     } else if (strcmp(command, "screenshot") == 0) {
         beginScreenshot();
+    } else if (strcmp(command, "networks") == 0) {
+        JsonDocument report;
+        JsonArray saved = report["saved"].to<JsonArray>();
+        for (unsigned i = 0; i < known.count; ++i) saved.add(known.list[i].ssid);
+        JsonArray nearby = report["nearby"].to<JsonArray>();
+        for (unsigned i = 0; i < setupUi.networkCount; ++i) {
+            JsonObject entry = nearby.add<JsonObject>();
+            entry["ssid"] = setupUi.networks[i].ssid;
+            entry["rssi"] = setupUi.networks[i].strength;
+            entry["secured"] = setupUi.networks[i].secured;
+        }
+        report["connected"] = connected ? setupUi.current : "";
+        Serial.print("NETWORKS ");
+        serializeJson(report, Serial);
+        Serial.println();
+    } else if (strcmp(command, "forget") == 0) {
+        JsonString ssid = request["ssid"].as<JsonString>();
+        if (ssid.isNull() || ssid.size() > 32 || known.find(ssid.c_str()) < 0) {
+            Serial.println("FIELD ERROR: forget needs the name of a saved network");
+        } else {
+            char name[33]{};
+            memcpy(name, ssid.c_str(), ssid.size());
+            forgetNetwork(name);
+        }
     } else if (strcmp(command, "wifi") == 0 || strcmp(command, "station") == 0 || strcmp(command, "timezone") == 0) {
         saveSettings(request.as<JsonObjectConst>(), command);
     } else if (strcmp(command, "slideshow") == 0) {
@@ -977,7 +1105,7 @@ void handleSerialLine() {
     } else if (strcmp(command, "preview") == 0) {
         Weather weather{};
         const char *station = request["station"] | DefaultStation;
-        if (!settings.wifi.ssid[0] && strcmp(station, settings.station) == 0 &&
+        if (!known.count && strcmp(station, settings.station) == 0 &&
             parseObservation(request["properties"].as<JsonObjectConst>(), weather)) {
             showWeather(weather, true);
         } else {
@@ -1011,7 +1139,7 @@ void readSerial() {
 
 const char *displayStatus(bool advertising) {
     if (preview) return advertising ? "USB preview   |   5 weather SSIDs" : "USB preview expired";
-    if (!settings.wifi.ssid[0]) return "Settings > Wi-Fi to connect";
+    if (!known.count) return "Settings > Wi-Fi to connect";
     if (!connected) return haveWeather ? "Wi-Fi offline   |   Last reading" : "Joining Wi-Fi";
     if (fetchFailed) return haveWeather ? "Retrying NOAA   |   Last reading" : "NOAA unavailable   |   Retrying";
     if (haveWeather) return advertising ? "5 weather SSIDs   |   NOAA" : "Last reading   |   SSIDs paused";
@@ -1035,9 +1163,12 @@ void setup() {
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
-    WiFi.setAutoReconnect(true);
+    // WifiLink owns reconnects; driver retries would block scans while offline.
+    WiFi.setAutoReconnect(false);
+    WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) { disconnectedAt = millis(); }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    setupUi.beforeScan = pauseLinkForScan;
     beginWeatherBeacons();
-    beginWifi(settings.wifi);
+    if (!known.count) beginWifi(Credentials{});
     fetchResults = xQueueCreate(1, sizeof(FetchResult));
     historyResults = xQueueCreate(1, sizeof(WeatherHistory));
     onlineRequests = xQueueCreate(2, sizeof(OnlineRequest));
@@ -1055,10 +1186,12 @@ void loop() {
     serviceWifiTrial(now);
     if (setupUi.pollKey()) redraw = true;
     if (setupUi.pollScan()) redraw = true;
+    serviceLink(now);
     bool online = WiFi.status() == WL_CONNECTED;
     if (online != connected) {
         connected = online;
         redraw = true;
+        snprintf(setupUi.current, sizeof(setupUi.current), "%s", connected ? WiFi.SSID().c_str() : "");
         if (connected) {
             Serial.printf("Wi-Fi connected on channel %d\n", WiFi.channel());
             configTzTime(settings.timezoneRule, "time.google.com", "pool.ntp.org");
@@ -1100,7 +1233,7 @@ void loop() {
         xTaskNotify(fetchTask, WeatherRequest, eSetBits);
     }
 
-    bool advertising = haveWeather && now - lastReading < BeaconLifetime && !setupUi.scanning &&
+    bool advertising = haveWeather && !restoredWeather && now - lastReading < BeaconLifetime && !setupUi.scanning &&
                        wifiTrial == WifiTrialStage::None;
     if (advertising && now - lastBeacon >= WeatherBeaconSpacingMs) {
         sendNextWeatherBeacon(names);

@@ -1,18 +1,13 @@
 #pragma once
 
 #include "online_data.h"
+#include "wifi_networks.h"
 
 class Adafruit_GFX;
 
-enum class SetupPanel { Home, Display, Networks, Timezones, Station, Places, Stations, Editor, Slideshow, Slides };
-enum class SetupAction { None, Connect, Timezone, Station, FindPlaces, FindStations, ToggleSlide, ClockFormat };
+enum class SetupPanel { Home, Display, Networks, Timezones, Station, Places, Stations, Editor, Slideshow, Slides, Saved };
+enum class SetupAction { None, Connect, Timezone, Station, FindPlaces, FindStations, ToggleSlide, ClockFormat, JoinSaved, Forget };
 enum class SetupField { Network, Password, Place, Station };
-
-struct WifiChoice {
-    char ssid[33];
-    int strength;
-    bool secured;
-};
 
 struct TimezoneChoice {
     const char *name;
@@ -28,6 +23,12 @@ struct SetupUi {
     bool passwordRequired = false;
     bool passwordVisible = false;
     WifiChoice networks[24]{};
+    char saved[KnownNetworkLimit][33]{};
+    unsigned savedCount = 0;
+    char current[33]{};
+    int forgetRow = -1;
+    // Lets the owner stop a pending join first; the driver refuses to scan while connecting.
+    void (*beforeScan)() = nullptr;
     Place places[PlaceLimit]{};
     StationChoice stations[StationLimit]{};
     Place place{};
@@ -54,6 +55,8 @@ struct SetupUi {
 
     void open(SetupPanel destination);
     bool pollScan();
+    void scan();
+    bool isSaved(const char *ssid) const;
     bool pressKey(int x, int y);
     void releaseKey();
     bool pollKey();
